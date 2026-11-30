@@ -88,6 +88,13 @@ class ToolPolicySecurityTest extends TestCase {
     public function testWebSurfaceAllowsAllTools(): void {
         $this->policy->setSurface(ToolPolicy::SURFACE_WEB);
         foreach ($this->policy->allToolNames() as $tool) {
+            $meta = $this->policy->getTool($tool);
+            // Tools may be intentionally scoped to other surfaces (e.g.
+            // read_assistant_skill is TaskProcessing-only); surface isolation
+            // for those is covered by the dedicated assertions below.
+            if ($meta === null || !in_array(ToolPolicy::SURFACE_WEB, $meta['surfaces'], true)) {
+                continue;
+            }
             $result = $this->policy->check($tool);
             $this->assertTrue($result['allowed'], "Tool '$tool' should be allowed on web surface");
         }
