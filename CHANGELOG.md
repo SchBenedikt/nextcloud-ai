@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.24.6 - 2026-11-30
+
+- Fix the Usage Metrics view crashing on render because the slow-tool table
+  called `formatToolName`, which was imported but never exposed to the template.
+
 ## 1.24.5 - 2026-11-23
 
 - Show disabled Assistant task types where the Nextcloud API exposes them and
