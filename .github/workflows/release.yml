@@ -83,6 +83,28 @@ jobs:
     permissions:
       contents: read
     steps:
+      - name: Verify app signing key
+        env:
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          key_file="$(mktemp)"
+          trap 'rm -f "$key_file"' EXIT
+          printf '%s\n' "$APP_PRIVATE_KEY" > "$key_file"
+          chmod 600 "$key_file"
+          # Fails fast with a clear error when the secret is not a valid PEM key.
+          openssl pkey -in "$key_file" -check -noout
+          # The store only accepts signatures made by the key whose certificate
+          # was registered via nextcloud/app-certificate-requests. Compare the
+          # public keys so a wrong/mismatched APP_PRIVATE_KEY fails here instead
+          # of as an opaque HTTP 400 from the App Store API.
+          curl -fsSL \
+            "https://raw.githubusercontent.com/nextcloud/app-certificate-requests/master/eva_ai/eva_ai.crt" \
+            -o registered.crt
+          openssl x509 -in registered.crt -pubkey -noout > registered.pub
+          openssl pkey -in "$key_file" -pubout > local.pub
+          diff -u registered.pub local.pub
+
       - name: Publish signed archive to Nextcloud App Store
         uses: R0Wi/nextcloud-appstore-push-action@a011fe619bcf6e77ddebc96f9908e1af4071b9c1
         with:
