@@ -226,7 +226,7 @@ export default {
 			document.removeEventListener('visibilitychange', refreshWhenVisible)
 			requestId++
 		})
-		return { days, loading, error, hasCurrentData, totals, byModel, daily, slowTools, ragRequestDuration, ragRequestOutcomes, embeddingQueryDuration, embeddingQueryRows, sqlDenseScan, sqlDenseScanRows, indexRuns, indexRunRows, chatStoreLockWait, chatStoreLockWaitRows, adminUsers, selectedUser, canFilterUsers, maxDaily, maxModel, inputShare, cards, format, formatMoney, priceKey, ensurePrice, savingPricing, pricingStatus, savePricing, load, downloadCsv, printReport, updatedLabel }
+		return { days, loading, error, hasCurrentData, totals, byModel, daily, slowTools, ragRequestDuration, ragRequestOutcomes, embeddingQueryDuration, embeddingQueryRows, sqlDenseScan, sqlDenseScanRows, indexRuns, indexRunRows, chatStoreLockWait, chatStoreLockWaitRows, adminUsers, selectedUser, canFilterUsers, maxDaily, maxModel, inputShare, cards, format, formatMoney, formatToolName, priceKey, ensurePrice, savingPricing, pricingStatus, savePricing, load, downloadCsv, printReport, updatedLabel }
 	},
 }
 </script>
