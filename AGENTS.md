@@ -7,7 +7,7 @@ and lint **EVA**, the Nextcloud app in this repo. For full context see
 ## Toolchain
 
 - Node.js / npm: see `.nvmrc` (24.x).
-- PHP: 8.2+ (with `curl`); CI also runs 8.3/8.4.
+- PHP: 8.2+ (with `curl`); CI also runs 8.3/8.4/8.5.
 - Ollama is only needed to run the app end‑to‑end, not for CI.
 
 ## Build
@@ -48,8 +48,12 @@ Keep new code lint‑clean where practical instead of mass‑editing existing fi
 
 ## CI workflows
 
-- `.github/workflows/tests.yml` — PHPUnit (8.2/8.3/8.4), frontend build +
-  bundle‑match, browser tests, Nextcloud app lifecycle, `php -l`.
+- `.github/workflows/tests.yml` — PHPUnit (8.2/8.3/8.4/8.5), frontend build +
+  bundle‑match, browser tests, Nextcloud app lifecycle, upgrade drills from
+  previous releases, `php -l`.
 - `.github/workflows/quality.yml` — `composer audit`, `npm audit`, ESLint
   (advisory).
 - `.github/workflows/nightly.yml` — Nextcloud stable30–35 + latest compat.
+- `.github/workflows/release.yml` — app archive + CycloneDX SBOM + SHA256SUMS.
+- All workflow actions are SHA‑pinned (see docs/CI.md "Action and image
+  pinning policy"); update them via Dependabot PRs, never floating tags.

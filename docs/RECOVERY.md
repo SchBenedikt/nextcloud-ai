@@ -166,3 +166,33 @@ post-restore check described above (`tests/runtime/restore-rehearsal.php` with
 validation, but no isolated staging restore rehearsal has been executed and
 recorded yet, and there is no cross-database recovery matrix. See
 [BACKEND-ROADMAP.md](BACKEND-ROADMAP.md) for the open release gates.
+
+## Dependency outages
+
+EVA is designed so a cache or locking outage degrades predictably instead of
+losing acknowledged data. The expected behavior, which the PHPUnit suite
+pins in `tests/EmbeddingCacheTest.php`, is:
+
+- **Distributed cache (embeddings, status cache).** `EmbeddingCache` treats
+  every backend error as non-fatal: `get()`/`putMany()`/`clear()` return
+  normally, embeddings are computed without cache hits, and a 15-second
+  process-local cooldown prevents hammering a dead backend. When the cache
+  recovers, the next call transparently re-creates the distributed cache and
+  normal hit/miss behavior resumes. Cached vectors are disposable — losing
+  them costs recomputation, never correctness.
+- **Chat rate limiting.** `RequestRateLimiter` uses Nextcloud's shared
+  locking cache first and falls back to a hashed SQL counter in
+  `eva_ai_rate_limits` when the cache fails; only when *both* stores fail does
+  it return "unlimited" for internal paths (key-authenticated API requests
+  still fail closed with 503).
+- **Index/chat locks.** `LockGuard` reclaims lock rows only when the tracked
+  run is idle, cancelled, or stale by heartbeat — a live worker's lock is
+  never stolen. Expired rows left by crashed workers are deleted and the
+  acquire retried once.
+
+To drill this on a disposable instance: stop the Redis/cache service (or
+point `memcache.distributed` at a dead endpoint), run an indexing pass and a
+few chat requests, confirm requests still complete (slower, uncached) and no
+chat or index data is lost, restart the cache, and confirm hit rates and lock
+recovery return to normal. Record cache downtime, request latency before and
+after, and any 429/503 responses in the rehearsal record above.
