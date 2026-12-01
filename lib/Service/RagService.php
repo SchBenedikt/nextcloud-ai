@@ -113,7 +113,7 @@ class RagService {
                 return $result;
             } finally {
                 $this->releaseChatActivity($activityHeld);
-                $this->usageMetrics?->recordRagRequest($request->userId, (int)round((hrtime(true) - $started) / 1_000_000), $outcome);
+                $this->traceContext->span('usage.write', fn () => $this->usageMetrics?->recordRagRequest($request->userId, (int)round((hrtime(true) - $started) / 1_000_000), $outcome));
                 try {
                     $this->logger->debug('eva_ai: chat request timings', [
                         'trace_id' => $this->traceContext->id(),
@@ -205,7 +205,7 @@ class RagService {
 				$toolStartedAt = hrtime(true);
 				$res = $seenToolCalls[$fingerprint] > self::MAX_IDENTICAL_TOOL_CALLS
 					? ['ok' => false, 'error' => 'The same tool call was already attempted twice; choose a different next step.']
-						: ($autonomousActions
+						: $this->traceContext->span('tool.execute', fn () => $autonomousActions
 							? $this->executor->runConfirmed($userId, $tc['name'], $toolArgs)
 							: $this->executor->run($userId, $tc['name'], $toolArgs));
 				$this->logToolTiming((string)($tc['name'] ?? ''), $toolStartedAt, !empty($res['ok']));
@@ -296,7 +296,7 @@ class RagService {
                 }
             } finally {
                 $this->releaseChatActivity($activityHeld);
-                $this->usageMetrics?->recordRagRequest($userId, (int)round((hrtime(true) - $started) / 1_000_000), $outcome);
+                $this->traceContext->span('usage.write', fn () => $this->usageMetrics?->recordRagRequest($userId, (int)round((hrtime(true) - $started) / 1_000_000), $outcome));
                 try {
                     $this->logger->debug('eva_ai: streamed chat request timings', [
                         'trace_id' => $this->traceContext->id(),
@@ -447,7 +447,7 @@ $this->executor->setUserId($userId);
                     $seenToolCalls[$fingerprint] = ($seenToolCalls[$fingerprint] ?? 0) + 1;
                     $res = $seenToolCalls[$fingerprint] > self::MAX_IDENTICAL_TOOL_CALLS
                         ? ['ok' => false, 'error' => 'The same tool call was already attempted twice; choose a different next step.']
-                        : $this->executor->run($userId, $toolName, $toolArgs);
+                        : $this->traceContext->span('tool.execute', fn () => $this->executor->run($userId, $toolName, $toolArgs));
                     $this->logToolTiming((string)$toolName, $toolStartedAt, !empty($res['ok']));
                     $this->collectToolSources($toolName, $res);
                     $toolFailure = $toolFailure || empty($res['ok']);
@@ -519,7 +519,7 @@ $this->executor->setUserId($userId);
         $started = hrtime(true);
         $failed = true;
         try {
-            $result = $this->ollama->chat($messages, $tools, $timeout, null, $preferredModel);
+            $result = $this->traceContext->span('provider.chat', fn () => $this->ollama->chat($messages, $tools, $timeout, null, $preferredModel));
             $failed = isset($result['error']);
             return $result;
         } finally {
@@ -533,7 +533,8 @@ $this->executor->setUserId($userId);
         $failed = false;
         $completed = false;
         try {
-            foreach ($this->ollama->chatStream($messages, $tools, $timeout, $preferredModel) as $event) {
+            $events = $this->traceContext->spanGenerator('provider.chat', fn () => $this->ollama->chatStream($messages, $tools, $timeout, $preferredModel));
+            foreach ($events as $event) {
                 if (($event['type'] ?? '') === 'error') $failed = true;
                 yield $event;
             }
@@ -969,7 +970,7 @@ $this->executor->setUserId($userId);
             }
             $conversation .= '[user] ' . mb_substr($message, 0, 600) . "\n";
             $conversation .= '[assistant] ' . mb_substr($answer, 0, 900) . "\n";
-            $result = $this->ollama->chat([
+            $result = $this->traceContext->span('provider.followups', fn () => $this->ollama->chat([
                 ['role' => 'system', 'content' =>
                     "You suggest up to three useful follow-up questions for a chat assistant. Return only a JSON array of strings in {$lang}. Each question must add a distinct next step grounded in the recent conversation, avoid repeating any earlier user question, and must not be generic. If no useful follow-up exists, return []."
                 ],
@@ -977,7 +978,7 @@ $this->executor->setUserId($userId);
                     . ($sourceNames !== [] ? "\n\nRelevant file names: " . implode(', ', array_slice($sourceNames, 0, 4)) : '')
                     . "\n\nReturn up to three follow-up questions as a JSON array."
                 ],
-            ], [], 25);
+            ], [], 25));
 
             if (!isset($result['error']) && isset($result['answer']) && is_string($result['answer'])) {
                 $raw = trim($result['answer']);

@@ -65,6 +65,91 @@ Qdrant canary. Never point a rehearsal restore at a production collection.
    traffic. Observe queue depth, oldest queue age, and application logs for
    retries or failed migrations.
 
+## Rehearsal procedure
+
+The following procedure automates the verifiable parts of a restore rehearsal
+on a staging instance. It does **not** replace the manual Nextcloud restore;
+it runs *after* an operator has restored SQL, the data directory, and config
+from one recovery point, and it exits non-zero on any failed check.
+
+### 1. Produce the backup set and manifest
+
+Take the consistent backup described above (SQL dump plus AppData archive at
+the same recovery point) and write a restore manifest next to it:
+
+```json
+{
+  "format": "eva-ai.restore-manifest/1",
+  "database_backend": "sqlite",
+  "sql_dump_taken_at": 1767225600,
+  "appdata_archive_taken_at": 1767225600,
+  "tolerance_seconds": 300,
+  "label": "staging-2026-11",
+  "expected": {
+    "documents": 12,
+    "chunks": 40,
+    "sql_chats": 3,
+    "encrypted_chats": 3
+  }
+}
+```
+
+- `database_backend` is `sqlite`, `mysql`, `mariadb`, `pgsql`, or
+  `postgresql`; run the rehearsal once per backend.
+- `sql_dump_taken_at` and `appdata_archive_taken_at` are Unix timestamps of
+  when each artifact was captured. If they differ by more than
+  `tolerance_seconds` (default 300), the rehearsal refuses to proceed: that is
+  a mismatched recovery point and the restore itself is invalid. Re-take the
+  pair rather than widening the tolerance.
+- `expected` is optional. Record the counts observed on the source instance
+  (`documents`/`chunks` for the audit account's EVA index rows, `sql_chats`
+  for the SQL chat store, `encrypted_chats` for the encrypted chat
+  repository); the script asserts equality after restore.
+- `required_disabled_config` optionally lists additional `appconfig` keys
+  that must not be `1` after restore; it defaults to
+  `qdrant_enabled`, `vector_sync_enabled`, and `vector_points_enabled`.
+
+The manifest format is implemented and unit-tested in
+`lib/Recovery/RestoreManifest.php` (`tests/RestoreRehearsalManifestTest.php`).
+
+### 2. Run the rehearsal check
+
+On the restored staging instance, with outbound provider and Qdrant access
+still disabled:
+
+```bash
+NEXTCLOUD_ROOT=/var/www/nextcloud \
+EVA_TEST_RESTORE_REHEARSAL=1 \
+EVA_TEST_RESTORE_MANIFEST=/srv/backups/eva/restore-manifest.json \
+EVA_TEST_RESTORE_USER=eva-runtime-audit-restore \
+php tests/runtime/restore-rehearsal.php
+```
+
+The script validates the manifest first (mismatched recovery point = loud
+failure, exit 1), boots Nextcloud, then reports PASS/FAIL for: chat-store
+read, encrypted-chat repository read and migration state, document/chunk/chat
+counts against `expected`, vector generation and owner-fence state, vector
+outbox / account-cleanup / dirty-index backlog readability, the offline
+`VectorStorageStatus` snapshot, and the egress flags. It prints manifest
+validation, verification, and total durations; record them in the rehearsal
+log.
+
+Repeat for each database backend (SQLite, MariaDB, PostgreSQL) and record the
+results in the "Minimum rehearsal record" list below.
+
+### 3. What remains manual
+
+- Producing and restoring the actual Nextcloud backup (SQL dump, data
+  directory, `config/config.php`, encryption keys). The script assumes the
+  restore already happened.
+- Isolating the staging network so no provider or Qdrant egress is possible
+  during the rehearsal; the script only verifies the app's own switch
+  positions, it cannot prove no other egress path exists.
+- Re-enabling provider egress after approval, and any Qdrant snapshot restore
+  or fresh consented build.
+- Recording recovery duration for the *restore itself* (backup application
+  time); the script measures only the post-restore verification.
+
 ## Minimum rehearsal record
 
 For each restore rehearsal, record the EVA and Nextcloud versions, backup
@@ -75,7 +160,9 @@ disposable account. A passing restore is specific to that database/backend and
 deployment topology; it does not establish PostgreSQL/MariaDB portability,
 cluster consistency, provider availability, or production recovery time.
 
-Current implementation status: this runbook is new guidance. The integrated
-stack has not yet completed a full isolated restore rehearsal or a
-cross-database recovery matrix. See [BACKEND-ROADMAP.md](BACKEND-ROADMAP.md) for
-the open release gates.
+Current implementation status: this runbook is guidance plus the automated
+post-restore check described above (`tests/runtime/restore-rehearsal.php` with
+`lib/Recovery/RestoreManifest.php`). The check has unit coverage for manifest
+validation, but no isolated staging restore rehearsal has been executed and
+recorded yet, and there is no cross-database recovery matrix. See
+[BACKEND-ROADMAP.md](BACKEND-ROADMAP.md) for the open release gates.

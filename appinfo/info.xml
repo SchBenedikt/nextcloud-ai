@@ -85,6 +85,9 @@ Licensed under AGPL-3.0-or-later.
         <exporter>OCA\EvaAi\OpenMetrics\ProviderCompletionDuration</exporter>
         <exporter>OCA\EvaAi\OpenMetrics\RetrievalStageDuration</exporter>
         <exporter>OCA\EvaAi\OpenMetrics\RagRequestDuration</exporter>
+        <exporter>OCA\EvaAi\OpenMetrics\OperationDurationBuckets</exporter>
+        <exporter>OCA\EvaAi\OpenMetrics\ProviderCompletionDurationBuckets</exporter>
+        <exporter>OCA\EvaAi\OpenMetrics\RagRequestDurationBuckets</exporter>
         <exporter>OCA\EvaAi\OpenMetrics\IndexRunDuration</exporter>
         <exporter>OCA\EvaAi\OpenMetrics\IndexRunThroughput</exporter>
         <exporter>OCA\EvaAi\OpenMetrics\ChatStoreLockWait</exporter>
