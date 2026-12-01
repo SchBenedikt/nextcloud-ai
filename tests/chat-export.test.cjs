@@ -76,6 +76,61 @@ test('docx export is a zip package', () => {
 	assert.equal(content[1], 0x4b)
 })
 
+// The DOCX writer stores ZIP entries uncompressed, so entries can be read
+// back by walking the local file headers.
+function unzipEntries(zip) {
+	const bytes = zip instanceof Uint8Array ? zip : new Uint8Array(zip.buffer, zip.byteOffset, zip.byteLength)
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+	const decoder = new TextDecoder()
+	const entries = {}
+	let offset = 0
+	while (view.getUint32(offset, true) === 0x04034b50) {
+		const nameLength = view.getUint16(offset + 26, true)
+		const extraLength = view.getUint16(offset + 28, true)
+		const size = view.getUint32(offset + 18, true)
+		const name = decoder.decode(bytes.subarray(offset + 30, offset + 30 + nameLength))
+		const dataStart = offset + 30 + nameLength + extraLength
+		entries[name] = decoder.decode(bytes.subarray(dataStart, dataStart + size))
+		offset = dataStart + size
+	}
+	return entries
+}
+
+function docxParts(text) {
+	const { content } = context().createChatExport([{ role: 'assistant', text }], { format: 'docx', includeTimestamps: false, includeModelInfo: false })
+	return unzipEntries(content)
+}
+
+test('docx export emits a real table for Markdown tables', () => {
+	const parts = docxParts('| Name | Value |\n| --- | --- |\n| alpha | 1 |\n| beta | 2 |')
+	const document = parts['word/document.xml']
+	assert.ok(document.includes('<w:tbl>'), 'document.xml contains a w:tbl element')
+	assert.ok(document.includes('<w:tblGrid>'), 'table has a column grid')
+	assert.ok(document.includes('<w:tblHeader/>'), 'header row is marked as a table header')
+	assert.ok(document.includes('alpha') && document.includes('beta'))
+})
+
+test('docx export emits hyperlinks with relationships and numbering for nested lists', () => {
+	const parts = docxParts('See [the docs](https://example.com/docs) for details.\n\n- one\n  - nested\n1. first\n2. second')
+	const document = parts['word/document.xml']
+	const rels = parts['word/_rels/document.xml.rels']
+	assert.match(document, /<w:hyperlink r:id="rId3"/, 'link uses a document relationship')
+	assert.ok(rels.includes('relationships/hyperlink'), 'rels declares a hyperlink relationship')
+	assert.ok(rels.includes('Target="https://example.com/docs"'), 'relationship targets the URL')
+	assert.ok(document.includes('<w:numPr>'), 'list items use numbering')
+	assert.ok(document.includes('w:ilvl w:val="1"'), 'nested item keeps its level')
+	assert.ok(parts['word/numbering.xml'].includes('w:numFmt w:val="bullet"'), 'numbering defines bullets')
+	assert.ok(parts['word/numbering.xml'].includes('w:numFmt w:val="decimal"'), 'numbering defines decimals')
+})
+
+test('docx export keeps unsafe link targets as plain text', () => {
+	const parts = docxParts('Try [this](javascript:alert(1)) now.')
+	const rels = parts['word/_rels/document.xml.rels']
+	assert.ok(!rels.includes('javascript:'), 'no relationship is created for unsafe URLs')
+	assert.ok(!parts['word/document.xml'].includes('<w:hyperlink'), 'unsafe link is not a hyperlink')
+	assert.ok(parts['word/document.xml'].includes('javascript:'), 'the URL text is preserved')
+})
+
 test('createChatArchive packages chats as a zip and rejects invalid input', () => {
 	const { createChatArchive } = context()
 	const zip = createChatArchive([{ id: 'a', title: 'A', messages }, { id: 'b', title: 'B', messages }])

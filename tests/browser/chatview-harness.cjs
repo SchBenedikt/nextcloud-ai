@@ -24,7 +24,8 @@ function html() {
       window.__calls.push({ url: String(url), method, body })
       const path = String(url)
       let data = {}
-      if (path.endsWith('/models') && method === 'GET') data = { provider: 'ollama', chat: 'gemma4:cloud', models: ['gemma4:cloud', 'llama3.2:latest'], roles: { 'gemma4:cloud': { roles: ['chat'] }, 'llama3.2:latest': { roles: ['chat'] } } }
+      if (path.endsWith('/settings') && method === 'GET') data = window.__evaAiSettings || {}
+      else if (path.endsWith('/models') && method === 'GET') data = { provider: 'ollama', chat: 'gemma4:cloud', models: ['gemma4:cloud', 'llama3.2:latest'], roles: { 'gemma4:cloud': { roles: ['chat'] }, 'llama3.2:latest': { roles: ['chat'] } } }
       else if (path.endsWith('/images') && method === 'GET') data = { images: window.__generatedImages }
       else if (path.endsWith('/images/generate') && method === 'POST') data = { images: window.__generatedImages }
       else if (path.endsWith('/chats') && method === 'POST') data = { id: 'generated-test-chat', rev: 1 }
@@ -46,12 +47,31 @@ function html() {
   </script><style>html,body{margin:0;min-height:100%;}#chat-root{height:100vh;min-height:0}</style></body></html>`
 }
 
+// API responses for the axios-based lib/api.js client (XHR), which bypasses
+// the page's window.fetch mock. Specs set per-endpoint payloads before
+// opening the view; unknown endpoints get an empty OCS data object.
+let apiOverrides = {}
+function setChatViewApi(overrides) {
+  apiOverrides = overrides || {}
+}
+
 async function openChatView(page) {
   page.on('pageerror', (error) => console.error('[chatview pageerror]', error))
   await page.route('http://127.0.0.1:4173/**', async (route) => {
     const pathname = new URL(route.request().url()).pathname
     if (pathname === '/harness') {
       await route.fulfill({ body: html(), contentType: 'text/html' })
+      return
+    }
+    const apiMarker = '/apps/eva_ai/api/'
+    const apiIndex = pathname.indexOf(apiMarker)
+    if (apiIndex !== -1) {
+      const key = pathname.slice(apiIndex + apiMarker.length)
+      const data = Object.prototype.hasOwnProperty.call(apiOverrides, key) ? apiOverrides[key] : {}
+      await route.fulfill({
+        body: JSON.stringify({ ocs: { meta: { status: 'ok', statuscode: 100, statusstring: 'OK', message: 'OK' }, data } }),
+        contentType: 'application/json',
+      })
       return
     }
     const name = path.basename(pathname)
@@ -67,4 +87,4 @@ async function openChatView(page) {
   await page.waitForSelector('.head .chat-actions')
 }
 
-module.exports = { openChatView }
+module.exports = { openChatView, setChatViewApi }

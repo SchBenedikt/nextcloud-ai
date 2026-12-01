@@ -10,6 +10,7 @@
 			<p class="chat-composer__privacy">{{ $t('Attached images are sent to the configured chat provider with your message.') }}</p>
 		</div>
 		<p v-if="imageError" class="chat-composer__error" role="alert">{{ imageError }}</p>
+		<p v-if="voiceNote" class="chat-composer__voice" :class="{ 'is-error': voice.noticeError }" :role="voice.noticeError ? 'alert' : 'status'" aria-live="polite">{{ voiceNote }}</p>
 		<form ref="composerForm" class="chat-composer">
 			<input ref="imageInput" class="chat-composer__file" type="file" accept="image/png,image/jpeg,image/webp" multiple @change="onImagesSelected">
 			<NcButton class="chat-composer__attach" type="button" variant="tertiary" :aria-label="$t('Attach images')" :title="$t('Attach images')" :disabled="!ready || sending" @click="imageInput?.click()">
@@ -26,6 +27,26 @@
 				pill
 			/>
 			<NcButton
+				v-if="voice.available && voice.supported"
+				ref="micButton"
+				class="chat-composer__mic"
+				:class="{ 'is-recording': voice.recording }"
+				type="button"
+				variant="tertiary"
+				:aria-label="voice.recording ? $t('Stop voice input') : $t('Start voice input')"
+				:aria-pressed="voice.recording ? 'true' : 'false'"
+				:title="voice.recording ? $t('Stop voice input') : $t('Start voice input')"
+				:disabled="!ready || sending"
+				@click="toggleVoice">
+				<template #icon><NcIconSvgWrapper :path="mdiMicrophone" :size="20" /></template>
+			</NcButton>
+			<NcButton
+				v-if="voice.recording"
+				class="chat-composer__voice-cancel"
+				type="button"
+				variant="tertiary"
+				@click="cancelVoice">{{ $t('Cancel recording') }}</NcButton>
+			<NcButton
 				ref="sendButton"
 				class="chat-composer__send"
 				size="small"
@@ -40,10 +61,12 @@
 </template>
 
 <script>
-import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
 import { NcButton, NcIconSvgWrapper, NcTextField } from '@nextcloud/vue'
-import { mdiImageOutline, mdiSendOutline, mdiStopCircleOutline } from '@mdi/js'
+import { mdiImageOutline, mdiMicrophone, mdiSendOutline, mdiStopCircleOutline } from '@mdi/js'
 import { translate as t } from '../lib/i18n'
+import { api } from '../lib/api'
+import { createVoiceInput } from '../lib/voice-input'
 import { mountChat } from '../lib/vanilla'
 
 export default {
@@ -66,12 +89,103 @@ export default {
 		const composerForm = ref(null)
 		const composerField = ref(null)
 		const sendButton = ref(null)
+		const micButton = ref(null)
 		const imageInput = ref(null)
 		const draft = ref('')
 		const pendingImages = ref([])
 		const imageError = ref('')
 		const ready = ref(false)
 		const sending = ref(false)
+		// Voice input (Issue #991): the microphone button only appears after
+		// the user opted in AND the instance admin enabled the feature, and
+		// only when the browser actually implements speech recognition.
+		const voice = reactive({ available: false, supported: false, recording: false, notice: '', noticeError: false, persistent: false })
+		let voiceInput = null
+		const composerInputEl = () => composerField.value?.$el?.querySelector('input') || null
+		const currentDraft = () => {
+			const input = composerInputEl()
+			return input ? input.value : draft.value
+		}
+		const setDraft = (value) => {
+			const input = composerInputEl()
+			if (input) {
+				input.value = value
+				input.dispatchEvent(new Event('input', { bubbles: true }))
+			}
+			draft.value = value
+		}
+		const voiceNote = computed(() => {
+			if (voice.notice) return voice.notice
+			if (voice.available && voice.supported && !voice.recording) {
+				return t('Voice input uses your browser\'s speech recognition. Audio may be processed by your browser or operating system provider.')
+			}
+			return ''
+		})
+		const toggleVoice = () => {
+			if (!voiceInput) return
+			if (voice.recording) { voiceInput.stop(); return }
+			voice.notice = ''
+			voice.noticeError = false
+			voice.persistent = false
+			// Dictation only ever starts from this explicit click; nothing
+			// activates the microphone silently.
+			if (!voiceInput.start(currentDraft()) && !voice.noticeError) {
+				voice.noticeError = true
+				voice.persistent = true
+				voice.notice = t('Voice input could not start in this browser. You can keep typing your message.')
+			}
+		}
+		const cancelVoice = () => { if (voiceInput) voiceInput.cancel() }
+		const loadVoiceAvailability = async () => {
+			try {
+				const settings = await api('GET', 'settings')
+				if (String(settings?.voice_input_enabled) !== '1' || String(settings?.voice_input_available) !== '1') return
+				voice.available = true
+				voice.supported = Boolean(voiceInput?.supported)
+				if (!voice.supported) {
+					voice.notice = t('Voice input is not supported in this browser. You can keep typing your message.')
+					voice.persistent = true
+				}
+			} catch (_) { /* settings unavailable: keep voice UI hidden */ }
+		}
+		voiceInput = createVoiceInput({
+			onState: state => {
+				const recording = state === 'recording'
+				voice.recording = recording
+				if (recording) {
+					voice.notice = t('Listening')
+					voice.noticeError = false
+					voice.persistent = false
+				} else if (!voice.persistent && !voice.noticeError) {
+					voice.notice = ''
+				}
+			},
+			onInterim: text => {
+				if (!voice.recording) return
+				voice.noticeError = false
+				voice.notice = text ? t('Listening') + ' … ' + text : t('Listening')
+			},
+			onFinal: (text, details) => {
+				if (details?.cancel) {
+					setDraft(details.restore || '')
+					return
+				}
+				if (!text) return
+				const current = String(currentDraft() || '').trimEnd()
+				setDraft(current ? current + ' ' + text : text)
+				composerInputEl()?.focus()
+			},
+			onError: error => {
+				voice.recording = false
+				voice.noticeError = true
+				voice.persistent = true
+				voice.notice = error === 'not-allowed' || error === 'service-not-allowed'
+					? t('Microphone permission was denied. Allow microphone access in your browser to use voice input, or keep typing your message.')
+					: error === 'no-speech'
+						? t('No speech was detected. Try again, or keep typing your message.')
+						: t('Voice input could not start in this browser. You can keep typing your message.')
+			},
+		})
 		let mounted = false
 
 		const removeImage = id => {
@@ -144,8 +258,12 @@ export default {
 			root.value?.__evaAi?.destroy()
 			pendingImages.value.forEach(image => URL.revokeObjectURL(image.url))
 			pendingImages.value = []
+			if (voiceInput?.recording) voiceInput.cancel()
 		})
-		onMounted(mount)
+		onMounted(() => {
+			mount()
+			loadVoiceAvailability()
+		})
 		watch(() => props.initialPrompt, () => {
 			applyInitialPrompt()
 		})
@@ -156,7 +274,7 @@ export default {
 			if (mounted) mount()
 		})
 
-		return { root, composerForm, composerField, sendButton, imageInput, pendingImages, imageError, removeImage, onImagesSelected, draft, ready, sending, mdiImageOutline, mdiSendOutline, mdiStopCircleOutline }
+		return { root, composerForm, composerField, sendButton, imageInput, micButton, pendingImages, imageError, removeImage, onImagesSelected, draft, ready, sending, voice, voiceNote, toggleVoice, cancelVoice, mdiImageOutline, mdiMicrophone, mdiSendOutline, mdiStopCircleOutline }
 	},
 }
 </script>
@@ -582,6 +700,17 @@ export default {
 .chat-composer__send {
 	flex: 0 0 auto;
 }
+
+.chat-composer__mic { flex: 0 0 auto; }
+.chat-composer__mic.is-recording { color: var(--color-error, #e9322d); }
+.chat-composer__voice-cancel { flex: 0 0 auto; white-space: nowrap; }
+.chat-composer__voice {
+	width: min(100%, var(--eva-chat-column-width, 900px));
+	margin: 0 auto 6px;
+	color: var(--color-text-maxcontrast, #666);
+	font-size: 12px;
+}
+.chat-composer__voice.is-error { color: var(--color-error, #e9322d); }
 
 @media (max-width: 600px) {
 	.chatview-shell { padding-inline: 12px; }
