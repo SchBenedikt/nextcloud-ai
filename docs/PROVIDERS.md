@@ -151,3 +151,40 @@ proxy-side egress policy and a future compatible transport mode; do not disable
 this guard to make a proxy work. DNS names defined only in `/etc/hosts` are not
 resolved by this policy; use a literal approved address or a DNS record. No
 connection or transfer to a hosted provider is performed during app installation.
+
+## Live contract smoke tests
+
+`tools/provider-smoke.php` verifies a *configured* provider end to end. It is
+opt-in and operator-run — CI never executes it, so offline builds stay
+independent of any account or network.
+
+```sh
+# Groq (key read from the environment, never printed)
+EVA_SMOKE_GROQ_KEY=gsk_... php tools/provider-smoke.php \
+    --provider=groq --model=openai/gpt-oss-20b --cases=models,chat,stream,tools
+
+# Any OpenAI-compatible endpoint, including Ollama's /v1 surface
+php tools/provider-smoke.php --provider=ollama --model=qwen3 --cases=chat,stream
+php tools/provider-smoke.php --provider=openai \
+    --base-url=https://your-gateway.example/v1 --model=your-model \
+    --key-env=EVA_SMOKE_KEY --cases=chat,tools,images,audio
+```
+
+Cases map to the supported task types: `models` (discovery), `chat`
+(completion), `stream` (SSE, including an abort-after-750 ms cancellation
+probe), `tools` (function calling), `images` (`/images/generations`) and
+`audio` (`/audio/transcriptions` with a generated silence WAV). Providers or
+models that lack a modality report the case as `unsupported` rather than
+failing — the capability matrix is per endpoint, not assumed. Each report
+records the provider, base URL, model, per-case status
+(`pass`/`fail`/`unsupported`), answer previews, token usage, stream delta
+counts and cancellation behavior as JSON on stdout or `--out=file.json`.
+Authentication failures, rate limits and provider 5xx are `fail`; missing
+endpoints are `unsupported`.
+
+Keys are read only from the environment variable named by `--key-env`
+(`EVA_SMOKE_GROQ_KEY`, `EVA_SMOKE_OPENAI_KEY` by default) and are never
+printed or written to the report. Redirects are not followed, so credentials
+cannot leak to a different host. Run `php tools/provider-smoke.php
+--self-test` for the offline fixture checks; `tests/ProviderSmokeTest.php`
+covers the same path in CI.
