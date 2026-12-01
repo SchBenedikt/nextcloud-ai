@@ -33,3 +33,32 @@ test('transport and consumer errors propagate and release the reader', async () 
   await assert.rejects(ctx.readNdjson(body, () => { throw new Error('render failed') }), /render failed/)
   assert.equal(body.locked, false)
 })
+
+test('oversized unterminated frames are rejected and the reader is released', async () => {
+	const body = new ReadableStream({ start(controller) {
+		controller.enqueue(new TextEncoder().encode('{"type":"content","delta":"' + 'x'.repeat(500) + '"'))
+		// never closed and never newline-terminated
+	} })
+	await assert.rejects(ctx.readNdjson(body, () => {}, { maxFrameChars: 128 }), /maximum frame size/)
+	assert.equal(body.locked, false)
+})
+
+test('oversized terminated frames are rejected even with a following newline', async () => {
+	const body = new ReadableStream({ start(controller) {
+		controller.enqueue(new TextEncoder().encode('{"type":"content","delta":"' + 'y'.repeat(500) + '"}\n{"type":"done"}\n'))
+		controller.close()
+	} })
+	const events = []
+	await assert.rejects(ctx.readNdjson(body, event => events.push(event), { maxFrameChars: 128 }), /maximum frame size/)
+	assert.equal(body.locked, false)
+})
+
+test('frames within the bound still decode normally', async () => {
+	const body = new ReadableStream({ start(controller) {
+		controller.enqueue(new TextEncoder().encode('{"type":"content","delta":"ok"}\n'))
+		controller.close()
+	} })
+	const events = []
+	await ctx.readNdjson(body, event => events.push(event), { maxFrameChars: 128 })
+	assert.equal(JSON.stringify(events), JSON.stringify([{ type: 'content', delta: 'ok' }]))
+})

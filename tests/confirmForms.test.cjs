@@ -184,3 +184,42 @@ test('create_calendar_event absent optionals stay absent', () => {
 	}
 	assert.equal(args.start, '2030-07-01')
 })
+
+test('run_terminal_sequence parses newline-separated commands (LF, CRLF, empty lines)', () => {
+	for (const [input, expected] of [
+		['echo one\necho two', ['echo one', 'echo two']],
+		['echo one\r\necho two\r\n', ['echo one', 'echo two']],
+		['echo one\n\n  \necho two\n', ['echo one', 'echo two']],
+		['echo one', ['echo one']],
+	]) {
+		const form = buildConfirmForm({ name: 'run_terminal_sequence', arguments: { commands: input } })
+		assert.equal(JSON.stringify(form.getArguments().commands), JSON.stringify(expected))
+	}
+})
+
+test('run_terminal_sequence still accepts a JSON string array', () => {
+	const form = buildConfirmForm({ name: 'run_terminal_sequence', arguments: { commands: '["ls -la", "pwd"]' } })
+	assert.equal(JSON.stringify(form.getArguments().commands), JSON.stringify(['ls -la', 'pwd']))
+	const prefilled = buildConfirmForm({ name: 'run_terminal_sequence', arguments: { commands: ['ls', 'pwd'] } })
+	assert.equal(JSON.stringify(prefilled.getArguments().commands), JSON.stringify(['ls', 'pwd']))
+})
+
+test('create_file preserves significant whitespace in content', () => {
+	const content = '  indented first line\nsecond line\n\n'
+	const form = buildConfirmForm({ name: 'create_file', arguments: { path: 'notes/a.txt', content } })
+	const args = form.getArguments()
+	assert.equal(args.content, content)
+	assert.equal(args.path, 'notes/a.txt')
+	assert.equal(form.validate(), true)
+})
+
+test('create_note preserves significant whitespace in content', () => {
+	const content = '\nleading newline\ntrailing spaces   \n'
+	const form = buildConfirmForm({ name: 'create_note', arguments: { title: 'T', content } })
+	assert.equal(form.getArguments().content, content)
+})
+
+test('whitespace-only required content still fails validation', () => {
+	const form = buildConfirmForm({ name: 'create_file', arguments: { path: 'a.txt', content: '   \n  ' } })
+	assert.equal(form.validate(), false)
+})

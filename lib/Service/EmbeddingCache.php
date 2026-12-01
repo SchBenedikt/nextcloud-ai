@@ -167,6 +167,9 @@ class EmbeddingCache {
     public function clear(): void {
         try {
             $this->store()->clear();
+            // The dimension guard lives in the same store; the process-local
+            // memo must not keep serving pre-clear metadata.
+            $this->dimensionMemo = [];
         } catch (\Throwable $e) {
             $this->markUnavailable($e);
             $this->logger->debug('eva_ai embedding cache clear skipped', ['exception' => $e]);
@@ -185,8 +188,16 @@ class EmbeddingCache {
     /** Strict variant used by durable account erasure so cache failure is retried. */
     public function clearUserForErasure(string $userId): void {
         try {
-            if (!$this->store()->clear($this->userPrefix($userId))) {
+            $prefix = $this->userPrefix($userId);
+            if (!$this->store()->clear($prefix)) {
                 throw new \RuntimeException('Embedding cache did not confirm account erasure.');
+            }
+            // Drop this user's process-local dimension guards; other users'
+            // memo entries stay valid.
+            foreach (array_keys($this->dimensionMemo) as $memoKey) {
+                if (str_starts_with($memoKey, $prefix)) {
+                    unset($this->dimensionMemo[$memoKey]);
+                }
             }
         } catch (\Throwable $e) {
             $this->markUnavailable($e);
@@ -230,6 +241,9 @@ class EmbeddingCache {
         $this->unavailableUntil = time() + 15;
         $this->store = null;
         $this->initialized = false;
+        // A reconnect may land on a different backend state; the memoized
+        // dimension guards are only valid for the store that produced them.
+        $this->dimensionMemo = [];
         try {
             $this->logger->debug('eva_ai distributed embedding cache temporarily unavailable', [
                 'exception' => get_class($error),
