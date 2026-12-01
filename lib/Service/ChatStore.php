@@ -42,7 +42,8 @@ class ChatStore {
         private ILockingProvider $lockingProvider,
         private ?ICrypto $crypto = null,
         private ?EncryptedChatRepository $sqlChats = null,
-        private ?UsageMetrics $usageMetrics = null
+        private ?UsageMetrics $usageMetrics = null,
+        private ?TraceContext $traceContext = null
     ) {
     }
 
@@ -923,7 +924,7 @@ class ChatStore {
         if ($role !== 'user' && $role !== 'assistant') {
             return;
         }
-        $this->withChatAwareLock($user, $id, function () use ($user, $id, $role, $text, $followups, $regenerateRev, $confirmation, $tools, $model): void {
+        $this->tracedStore('chat.store', fn () => $this->withChatAwareLock($user, $id, function () use ($user, $id, $role, $text, $followups, $regenerateRev, $confirmation, $tools, $model): void {
             if ($this->sqlReadsEnabled($user)) {
                 $chat = $this->sqlChats->chat($user, $id);
                 if ($chat === null) return;
@@ -942,12 +943,12 @@ class ChatStore {
             }
             unset($chat);
             $this->write($user, $all);
-        });
+        }));
     }
 
     /** Both messages and the receipt share one protected encrypted-file write. */
     public function appendTurn(string $user, string $id, \OCA\EvaAi\Dto\ChatTurnRequest $turn): array {
-        return $this->withChatAwareLock($user, $id, function () use ($user, $id, $turn): array {
+        return $this->tracedStore('chat.store', fn () => $this->withChatAwareLock($user, $id, function () use ($user, $id, $turn): array {
             if ($this->sqlReadsEnabled($user)) {
                 $chat = $this->sqlChats->chat($user, $id);
                 if ($chat === null) return ['error' => 'not_found'];
@@ -992,7 +993,7 @@ class ChatStore {
                 return ['ok' => true, 'rev' => $rev];
             }
             return ['error' => 'not_found'];
-        });
+        }));
     }
 
     /** Mutates only the in-memory chat; the caller owns the user lock and write. */
@@ -1501,6 +1502,11 @@ class ChatStore {
      * share the user lock only in reader mode (fencing whole-user migration or
      * maintenance) and take a second lock scoped to their own conversation.
      */
+    /** Emit a bounded native diagnostics span around a chat-store write when a trace is active. */
+    private function tracedStore(string $name, callable $operation): mixed {
+        return $this->traceContext === null ? $operation() : $this->traceContext->span($name, $operation);
+    }
+
     private function withChatAwareLock(string $user, string $chatId, callable $operation, int $mode = ILockingProvider::LOCK_EXCLUSIVE): mixed {
         if (!$this->sqlReadsEnabled($user)) {
             return $this->withUserLock($user, function () use ($user, $operation): mixed {

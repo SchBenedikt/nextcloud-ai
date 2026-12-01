@@ -45,3 +45,9 @@ not compare the full hybrid lexical/RRF behavior, establish production recall,
 measure workload latency or replace a multi-day shadow/soak period. It does not
 provide canary or primary vector search. These are later roadmap gates. SQL stays
 the rollback-free active path throughout.
+
+Cutover, interrupted-activation rollback and repeatable rollback control are
+rehearsed in `tests/GenerationCutoverRehearsalTest.php` and the opt-in staging
+script `tests/runtime/generation-cutover.php`; see
+[docs/generation-cutover-rehearsal.md](generation-cutover-rehearsal.md) for
+what is automated versus what still requires staging.

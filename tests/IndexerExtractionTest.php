@@ -378,6 +378,36 @@ final class IndexerExtractionTest extends TestCase {
         self::assertStringContainsString('Rohnotiz', $text);
     }
 
+    /**
+     * External storage often reports .eml/.ipynb files as text/plain. The
+     * dedicated parsers must still run so the indexed text is the message or
+     * cell content, not the raw MIME/JSON markup (Issue #1009).
+     */
+    public function testTextPlainMimeStillRoutesStructuredFormatsToDedicatedParsers(): void {
+        $eml = "From: Anna Beispiel <anna@example.org>\n"
+            . "Subject: Rechnung Mai\n"
+            . "Content-Type: text/plain; charset=utf-8\n"
+            . "Content-Transfer-Encoding: quoted-printable\n"
+            . "\n"
+            . "die Rechnung f=C3=BCr Mai betr=C3=A4gt 1.200 Euro.\n";
+        $file = $this->mockFile('rechnung.eml', 'text/plain', $eml);
+        $text = $this->invokeExtract($this->extractor(), $file);
+        self::assertStringContainsString('die Rechnung für Mai beträgt 1.200 Euro.', $text);
+        self::assertStringContainsString('Subject: Rechnung Mai', $text);
+
+        $notebook = json_encode([
+            'cells' => [
+                ['cell_type' => 'markdown', 'source' => ["# Analyse\n", 'Ergebnis der Auswertung.']],
+            ],
+            'nbformat' => 4,
+        ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $file = $this->mockFile('analyse.ipynb', 'text/plain', (string)$notebook);
+        $text = $this->invokeExtract($this->extractor(), $file);
+        self::assertStringContainsString('[Markdown]', $text);
+        self::assertStringContainsString('Ergebnis der Auswertung.', $text);
+        self::assertStringNotContainsString('"cells"', $text);
+    }
+
     /** A notebook that does not parse yields nothing instead of raw JSON noise. */
     public function testBrokenNotebookYieldsNoText(): void {
         $file = $this->mockFile('kaputt.ipynb', 'application/x-ipynb+json', '{"cells": [not json');

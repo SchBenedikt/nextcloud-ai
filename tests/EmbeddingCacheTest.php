@@ -108,4 +108,161 @@ final class EmbeddingCacheTest extends TestCase {
         self::assertSame([[9.0, 9.0], [1.0, 2.0], [1.0, 2.0]], $vectors);
         self::assertSame(['cache_hits' => 1, 'cache_misses' => 1, 'ollama_requests' => 1], $ollama->lastEmbeddingStats());
     }
+
+    /** Shared in-memory ICache factory for multi-instance tests. */
+    private function sharedCacheFactory(array &$values): \OCP\ICacheFactory {
+        $cacheFactory = $this->createMock(\OCP\ICacheFactory::class);
+        $cacheFactory->method('createDistributed')->willReturnCallback(
+            static function () use (&$values): \OCP\ICache {
+                return new class($values) implements \OCP\ICache {
+                    public function __construct(private array &$values) {
+                    }
+                    public function get(string $key): mixed {
+                        return $this->values[$key]['value'] ?? null;
+                    }
+                    public function set(string $key, mixed $value, int $ttl = 0): bool {
+                        $this->values[$key] = ['ttl' => $ttl, 'value' => $value];
+                        return true;
+                    }
+                    public function hasKey(string $key): bool {
+                        return isset($this->values[$key]);
+                    }
+                    public function remove(string $key): bool {
+                        unset($this->values[$key]);
+                        return true;
+                    }
+                    public function clear(string $prefix = ''): bool {
+                        foreach (array_keys($this->values) as $key) {
+                            if ($prefix === '' || str_starts_with($key, $prefix)) {
+                                unset($this->values[$key]);
+                            }
+                        }
+                        return true;
+                    }
+                    public static function isAvailable(): bool {
+                        return true;
+                    }
+                };
+            }
+        );
+        return $cacheFactory;
+    }
+
+    private function cacheConfig(): AppConfig {
+        $config = $this->createMock(AppConfig::class);
+        $config->method('get')->willReturnCallback(
+            static fn(string $key): string => $key === 'embedding_model' ? 'nomic-embed-text' : ''
+        );
+        $config->method('ollamaUrl')->willReturn('http://127.0.0.1:11434');
+        return $config;
+    }
+
+    /**
+     * Issue #1003: after clearUserForErasure the process-local dimension memo
+     * must not keep judging entries written by another worker.
+     */
+    public function testUserErasureClearsTheProcessLocalDimensionMemo(): void {
+        $values = [];
+        $logger = $this->createMock(LoggerInterface::class);
+        $first = new EmbeddingCache($this->sharedCacheFactory($values), $this->cacheConfig(), $logger);
+        $second = new EmbeddingCache($this->sharedCacheFactory($values), $this->cacheConfig(), $logger);
+
+        // Prime the first instance's memo with a 2-dimensional guard.
+        $first->putMany([['userId' => 'alice', 'text' => 'hello world', 'vector' => [1, 2]]]);
+        self::assertNotNull($first->get('alice', 'hello world'));
+
+        $first->clearUserForErasure('alice');
+
+        // A second worker re-embeds the same text with a different model
+        // dimension; the first instance must see the fresh guard, not the
+        // stale memoized 2.
+        $second->putMany([['userId' => 'alice', 'text' => 'hello world', 'vector' => [1, 2, 3]]]);
+        $entry = $first->get('alice', 'hello world');
+        self::assertNotNull($entry);
+        self::assertSame([1.0, 2.0, 3.0], $entry['vector']);
+        self::assertSame(3, $entry['dimension']);
+    }
+
+    /** Issue #1003: clear() drops every process-local dimension guard. */
+    public function testClearResetsTheProcessLocalDimensionMemo(): void {
+        $values = [];
+        $logger = $this->createMock(LoggerInterface::class);
+        $first = new EmbeddingCache($this->sharedCacheFactory($values), $this->cacheConfig(), $logger);
+        $second = new EmbeddingCache($this->sharedCacheFactory($values), $this->cacheConfig(), $logger);
+
+        $first->putMany([['userId' => 'alice', 'text' => 'hello world', 'vector' => [1, 2]]]);
+        self::assertNotNull($first->get('alice', 'hello world'));
+
+        $first->clear();
+        $second->putMany([['userId' => 'alice', 'text' => 'hello world', 'vector' => [1, 2, 3]]]);
+        $entry = $first->get('alice', 'hello world');
+        self::assertNotNull($entry);
+        self::assertSame(3, $entry['dimension']);
+    }
+
+    /** A failing store must also drop memoized guards for the next reconnect. */
+    public function testCacheReconnectClearsTheProcessLocalDimensionMemo(): void {
+        $values = [];
+        $failing = false;
+        $cache = new class($values, $failing) implements \OCP\ICache {
+            public function __construct(private array &$values, private bool &$failing) {
+            }
+            public function get(string $key): mixed {
+                if ($this->failing) {
+                    throw new \RuntimeException('cache backend down');
+                }
+                return $this->values[$key]['value'] ?? null;
+            }
+            public function set(string $key, mixed $value, int $ttl = 0): bool {
+                if ($this->failing) {
+                    throw new \RuntimeException('cache backend down');
+                }
+                $this->values[$key] = ['ttl' => $ttl, 'value' => $value];
+                return true;
+            }
+            public function hasKey(string $key): bool {
+                return isset($this->values[$key]);
+            }
+            public function remove(string $key): bool {
+                unset($this->values[$key]);
+                return true;
+            }
+            public function clear(string $prefix = ''): bool {
+                if ($this->failing) {
+                    throw new \RuntimeException('cache backend down');
+                }
+                foreach (array_keys($this->values) as $key) {
+                    if ($prefix === '' || str_starts_with($key, $prefix)) {
+                        unset($this->values[$key]);
+                    }
+                }
+                return true;
+            }
+            public static function isAvailable(): bool {
+                return true;
+            }
+        };
+        $cacheFactory = $this->createMock(\OCP\ICacheFactory::class);
+        $cacheFactory->method('createDistributed')->willReturn($cache);
+        $store = new EmbeddingCache($cacheFactory, $this->cacheConfig(), $this->createMock(LoggerInterface::class));
+
+        $store->putMany([['userId' => 'alice', 'text' => 'hello world', 'vector' => [1, 2]]]);
+        self::assertNotNull($store->get('alice', 'hello world'));
+
+        // Backend failure forces markUnavailable(): store and memo reset.
+        $failing = true;
+        self::assertNull($store->get('alice', 'hello world'));
+        self::assertFalse($store->available());
+
+        // "Another worker" writes a 3-dimensional entry while we are down.
+        $failing = false;
+        // Skip the 15s failure cooldown; the reconnect path is what matters.
+        (new \ReflectionProperty(EmbeddingCache::class, 'unavailableUntil'))->setValue($store, 0);
+        $second = new EmbeddingCache($this->sharedCacheFactory($values), $this->cacheConfig(), $this->createMock(LoggerInterface::class));
+        $second->putMany([['userId' => 'alice', 'text' => 'hello world', 'vector' => [1, 2, 3]]]);
+
+        $entry = $store->get('alice', 'hello world');
+        self::assertNotNull($entry);
+        self::assertSame(3, $entry['dimension']);
+    }
 }

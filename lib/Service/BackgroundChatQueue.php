@@ -17,6 +17,10 @@ final class BackgroundChatQueue {
     private const MAX_ITEMS = 10;
     private const MAX_MESSAGE_CHARS = 20000;
     private const MAX_HISTORY_ITEMS = 100;
+    /** Serialized byte budgets: character caps alone do not bound storage. */
+    private const MAX_REQUEST_BYTES = 1048576;
+    private const MAX_QUEUE_BYTES = 8388608;
+    private const MAX_HISTORY_BYTES = 2097152;
     public const MAX_RUNTIME_SECONDS = 300;
     private const MAX_HISTORY_RUNS = 30;
 
@@ -27,11 +31,14 @@ final class BackgroundChatQueue {
     }
 
     /**
-     * @return array{id:string,duplicate:bool}|null
+     * @return array{id?:string,duplicate?:bool,error?:string}|null
+     *         `error` is one of `invalid`, `message_too_large`, `queue_full`
+     *         or `storage_budget` when the request is rejected.
      */
     public function enqueueRequest(string $user, string $chatId, string $message, array $history, ?string $requestedId = null): ?array {
         $message = trim($message);
-        if ($user === '' || $chatId === '' || $message === '' || mb_strlen($message) > self::MAX_MESSAGE_CHARS) return null;
+        if ($user === '' || $chatId === '' || $message === '') return ['error' => 'invalid'];
+        if (mb_strlen($message) > self::MAX_MESSAGE_CHARS) return ['error' => 'message_too_large'];
         $cleanHistory = [];
         foreach (array_slice($history, -self::MAX_HISTORY_ITEMS) as $item) {
             if (!is_array($item)) continue;
@@ -40,6 +47,10 @@ final class BackgroundChatQueue {
             if (!in_array($role, ['user', 'assistant'], true) || trim($content) === '') continue;
             $cleanHistory[] = ['role' => $role, 'content' => mb_substr($content, 0, 20000)];
         }
+        // Bound the serialized size of one queued request. When the history
+        // exceeds the per-request budget the oldest turns are dropped first;
+        // the current message and the most recent context are retained.
+        $cleanHistory = $this->boundToByteBudget($cleanHistory, self::MAX_REQUEST_BYTES - $this->encodedLength($message) - 512);
         return $this->withLock($user, function () use ($user, $chatId, $message, $cleanHistory, $requestedId): ?array {
             $items = $this->read($user);
             $history = $this->readHistory($user);
@@ -87,14 +98,22 @@ final class BackgroundChatQueue {
                 }
             }
             $active = count(array_filter($items, static fn(array $item): bool => in_array(($item['status'] ?? ''), ['pending', 'running', 'paused'], true)));
-            if ($active >= self::MAX_ITEMS) return null;
+            if ($active >= self::MAX_ITEMS) return ['error' => 'queue_full'];
             $id = $validRequestedId ? $requestedId : 'bg_' . date('YmdHis') . '_' . bin2hex(random_bytes(5));
             if (!$validRequestedId) {
                 while ($this->requestIdExists($id, $items, $history)) {
                     $id = 'bg_' . date('YmdHis') . '_' . bin2hex(random_bytes(5));
                 }
             }
-            $items[] = ['id' => $id, 'requestHash' => $requestHash, 'traceId' => bin2hex(random_bytes(16)), 'chatId' => $chatId, 'message' => $message, 'history' => $cleanHistory, 'status' => 'pending', 'attempts' => 0, 'steps' => 0, 'created' => time(), 'deadline' => time() + self::MAX_RUNTIME_SECONDS, 'availableAt' => time() + 15];
+            $item = ['id' => $id, 'requestHash' => $requestHash, 'traceId' => bin2hex(random_bytes(16)), 'chatId' => $chatId, 'message' => $message, 'history' => $cleanHistory, 'status' => 'pending', 'attempts' => 0, 'steps' => 0, 'created' => time(), 'deadline' => time() + self::MAX_RUNTIME_SECONDS, 'availableAt' => time() + 15];
+            // Aggregate byte budget for the whole serialized queue record:
+            // reject the enqueue instead of letting per-user config storage
+            // grow without bound while ten large requests are active.
+            if ($this->encodedLength(array_merge($items, [$item])) > self::MAX_QUEUE_BYTES) {
+                $this->logger->info('eva_ai: background chat queue byte budget reached', ['user' => $user]);
+                return ['error' => 'storage_budget'];
+            }
+            $items[] = $item;
             $this->write($user, $items);
             $this->rememberUser($user);
             return ['id' => $id, 'duplicate' => false];
@@ -146,7 +165,9 @@ final class BackgroundChatQueue {
                     'status' => 'completed', 'created' => (int)($completed['created'] ?? time()), 'finishedAt' => time(),
                     'toolHistory' => array_values(array_slice(is_array($completed['toolHistory'] ?? null) ? $completed['toolHistory'] : [], -50)),
                 ];
-                $this->writeHistory($user, array_slice($history, -self::MAX_HISTORY_RUNS));
+                // Retention check: keep the newest completed runs within the
+                // serialized byte budget in addition to the run-count cap.
+                $this->writeHistory($user, $this->boundToByteBudget(array_slice($history, -self::MAX_HISTORY_RUNS), self::MAX_HISTORY_BYTES));
             }
             $this->write($user, $remaining);
         });
@@ -433,8 +454,31 @@ final class BackgroundChatQueue {
         return false;
     }
 
-    private function writeHistory(string $user, array $items): void { if ($items === []) { $this->config->deleteUserValue($user, AppConfig::APP, self::HISTORY_KEY); return; } $this->config->setUserValue($user, AppConfig::APP, self::HISTORY_KEY, json_encode(array_values($items), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]'); }
-    private function write(string $user, array $items): void { if ($items === []) { $this->config->deleteUserValue($user, AppConfig::APP, self::KEY); return; } $this->config->setUserValue($user, AppConfig::APP, self::KEY, json_encode(array_values($items), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '[]'); }
+    private function encodedLength(mixed $value): int {
+        $encoded = json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
+        return $encoded === false ? 0 : strlen($encoded);
+    }
+
+    /**
+     * Keep the newest entries of a list whose combined serialized size stays
+     * within $budgetBytes. Older entries are dropped first so recent context
+     * and the newest completed runs survive.
+     */
+    private function boundToByteBudget(array $items, int $budgetBytes): array {
+        $total = 2; // '[]'
+        $keepFrom = count($items);
+        for ($i = count($items) - 1; $i >= 0; $i--) {
+            $size = $this->encodedLength($items[$i]) + 1; // separating comma
+            if ($total + $size > $budgetBytes) break;
+            $total += $size;
+            $keepFrom = $i;
+        }
+        return array_values(array_slice($items, $keepFrom));
+    }
+
+    private function writeHistory(string $user, array $items): void { if ($items === []) { $this->config->deleteUserValue($user, AppConfig::APP, self::HISTORY_KEY); return; } $this->config->setUserValue($user, AppConfig::APP, self::HISTORY_KEY, $this->encode($items)); }
+    private function write(string $user, array $items): void { if ($items === []) { $this->config->deleteUserValue($user, AppConfig::APP, self::KEY); return; } $this->config->setUserValue($user, AppConfig::APP, self::KEY, $this->encode($items)); }
+    private function encode(array $items): string { return json_encode(array_values($items), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE) ?: '[]'; }
     private function mutate(string $user, callable $fn): void { $this->withLock($user, function () use ($user, $fn): void { $this->write($user, $fn($this->read($user))); }); }
     private function withLock(string $user, callable $fn): mixed {
         $path = 'eva_ai/bgchat/' . substr(hash('sha256', $user), 0, 40);

@@ -1,6 +1,58 @@
 import axios from '@nextcloud/axios'
 import { generateOcsUrl } from '@nextcloud/router'
 
+const MAX_RETRY_DELAY_MS = 10000
+
+/**
+ * Delay before the next attempt. A server-supplied Retry-After header wins
+ * (seconds or HTTP date, bounded); otherwise a jittered linear backoff keeps
+ * retries from synchronizing across clients.
+ */
+function retryDelayMs(error, attempt) {
+	const headers = error?.response?.headers || {}
+	const retryAfter = headers['retry-after'] ?? (typeof headers.get === 'function' ? headers.get('retry-after') : undefined)
+	if (retryAfter !== undefined && retryAfter !== null && retryAfter !== '') {
+		const seconds = Number(retryAfter)
+		if (Number.isFinite(seconds) && seconds >= 0) {
+			return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS)
+		}
+		const date = Date.parse(String(retryAfter))
+		if (Number.isFinite(date)) {
+			return Math.min(Math.max(0, date - Date.now()), MAX_RETRY_DELAY_MS)
+		}
+	}
+	const base = 150 * (attempt + 1)
+	return Math.min(Math.round(base * (0.5 + Math.random() * 0.5)), MAX_RETRY_DELAY_MS)
+}
+
+function abortError(signal) {
+	const reason = signal && signal.reason
+	if (reason instanceof Error && reason.code === 'ERR_CANCELED') return reason
+	const error = new Error((reason && reason.message) || 'The request was aborted.')
+	error.name = (reason && reason.name) || 'CanceledError'
+	error.code = 'ERR_CANCELED'
+	return error
+}
+
+/** Sleep that rejects as soon as the caller's signal aborts. */
+function waitForRetry(ms, signal) {
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(abortError(signal))
+			return
+		}
+		const timer = setTimeout(() => {
+			signal?.removeEventListener?.('abort', onAbort)
+			resolve()
+		}, ms)
+		const onAbort = () => {
+			clearTimeout(timer)
+			reject(abortError(signal))
+		}
+		signal?.addEventListener?.('abort', onAbort, { once: true })
+	})
+}
+
 /**
  * Wraps the OCS JSON API used by the backend (same contract as before).
  * Uses the standard Nextcloud axios client, which automatically sends the
@@ -36,7 +88,7 @@ export async function api(method, path, data, options = {}) {
 			const status = Number(error?.response?.status || 0)
 			const retryable = status === 408 || status === 429 || status >= 500 || !error?.response
 			if (!retryable || attempt >= maxRetries) throw error
-			await new Promise(resolve => setTimeout(resolve, 150 * (attempt + 1)))
+			await waitForRetry(retryDelayMs(error, attempt), cfg.signal)
 		}
 	}
 	if (!res) throw lastError || new Error('API request failed')

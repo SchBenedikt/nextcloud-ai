@@ -15,15 +15,20 @@ export function createVoiceInput(options = {}) {
 	function start(currentText = '') {
 		if (!supported || recording) return false
 		try {
-			recognition = new Recognition()
-			recognition.lang = options.lang || globalThis.document?.documentElement?.lang || globalThis.navigator?.language || 'en-US'
-			recognition.interimResults = true
-			recognition.continuous = false
+			const instance = new Recognition()
+			recognition = instance
+			instance.lang = options.lang || globalThis.document?.documentElement?.lang || globalThis.navigator?.language || 'en-US'
+			instance.interimResults = true
+			instance.continuous = false
 			originalText = String(currentText)
 			cancelled = false
 			recording = true
-			recognition.onstart = () => onState('recording')
-			recognition.onresult = event => {
+			// Handlers belong to one recognition session: a delayed callback from
+			// a cancelled or superseded instance must never touch the active one.
+			const isActive = () => recording && recognition === instance
+			instance.onstart = () => { if (isActive()) onState('recording') }
+			instance.onresult = event => {
+				if (!isActive()) return
 				let interim = ''
 				let finalText = ''
 				for (let i = event.resultIndex || 0; i < event.results.length; i++) {
@@ -35,18 +40,19 @@ export function createVoiceInput(options = {}) {
 				if (finalText.trim()) onFinal(finalText.trim())
 				onInterim(interim.trim())
 			}
-			recognition.onerror = event => {
+			instance.onerror = event => {
+				if (!isActive()) return
 				if (event?.error === 'aborted' && cancelled) return
 				onError(event?.error || 'unknown')
 			}
-			recognition.onend = () => {
-				if (cancelled) return
+			instance.onend = () => {
+				if (!isActive()) return
 				recording = false
 				recognition = null
 				onInterim('')
 				onState('idle')
 			}
-			recognition.start()
+			instance.start()
 			return true
 		} catch (error) {
 			recording = false

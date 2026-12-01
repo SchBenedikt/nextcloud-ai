@@ -155,3 +155,27 @@ test('date boundaries filter messages and reject invalid ranges', () => {
 	assert.throws(() => createChatExport(messages, { fromDate: 'nope' }), /date is invalid/)
 	assert.throws(() => createChatExport(messages, { fromDate: '2026-02-01', toDate: '2026-01-01' }), /on or before/)
 })
+
+test('createChatArchive never drops conversations to filename collisions', () => {
+	const { createChatArchive } = context()
+	// 'a?', 'a_' and 'a_-3' all sanitize/collide through the suffix scheme.
+	const chats = [
+		{ id: 'a_', title: 'A', messages },
+		{ id: 'a_-3', title: 'B', messages },
+		{ id: 'a?', title: 'C', messages },
+	]
+	const zip = createChatArchive(chats)
+	const names = []
+	const view = new DataView(zip.buffer, zip.byteOffset, zip.byteLength)
+	let offset = 0
+	while (offset + 30 <= zip.length && view.getUint32(offset, true) === 0x04034b50) {
+		const nameLength = view.getUint16(offset + 26, true)
+		const extraLength = view.getUint16(offset + 28, true)
+		const size = view.getUint32(offset + 18, true)
+		names.push(new TextDecoder().decode(zip.subarray(offset + 30, offset + 30 + nameLength)))
+		offset += 30 + nameLength + extraLength + size
+	}
+	assert.equal(names.length, 3)
+	assert.equal(new Set(names).size, 3)
+	assert.deepEqual(names.sort(), ['chat-a_-3.md', 'chat-a_-4.md', 'chat-a_.md'])
+})
