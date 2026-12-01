@@ -34,10 +34,15 @@ final class ModelSelectionValidator {
         ];
         foreach ($expect as $key => $role) {
             if (($pending['chat_provider'] ?? $this->config->get('chat_provider')) !== 'ollama' && $role === 'chat') continue;
-            if (!isset($pending[$key]) || !is_scalar($pending[$key])) {
+            // Validate the effective selection: a pending value wins, otherwise
+            // the stored one. An endpoint-only update must still re-check the
+            // retained models against the new server's capabilities, otherwise
+            // a previously saved incompatible model escapes validation.
+            $raw = array_key_exists($key, $pending) ? $pending[$key] : $this->config->get($key);
+            if (!is_scalar($raw)) {
                 continue;
             }
-            $model = trim((string)$pending[$key]);
+            $model = trim((string)$raw);
             if ($model === '') {
                 continue;
             }
