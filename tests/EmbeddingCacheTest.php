@@ -108,4 +108,119 @@ final class EmbeddingCacheTest extends TestCase {
         self::assertSame([[9.0, 9.0], [1.0, 2.0], [1.0, 2.0]], $vectors);
         self::assertSame(['cache_hits' => 1, 'cache_misses' => 1, 'ollama_requests' => 1], $ollama->lastEmbeddingStats());
     }
+
+    /**
+     * Issue #993: a dead distributed cache must degrade to "no cache", never
+     * to failed embeddings. Every public entry point stays non-throwing and
+     * the factory is not hammered while the cooldown is active.
+     */
+    public function testCacheBackendOutageIsNonFatalAndEntersCooldown(): void {
+        $cacheFactory = $this->createMock(\OCP\ICacheFactory::class);
+        $cacheFactory->expects(self::once())
+            ->method('createDistributed')
+            ->willThrowException(new \RuntimeException('redis connection refused'));
+        $config = $this->createMock(AppConfig::class);
+        $config->method('get')->willReturn('nomic-embed-text');
+        $config->method('ollamaUrl')->willReturn('http://127.0.0.1:11434');
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects(self::atLeastOnce())->method('debug');
+
+        $store = new EmbeddingCache($cacheFactory, $config, $logger);
+
+        self::assertFalse($store->available());
+        self::assertNull($store->get('alice', 'some text'));
+        $store->putMany([['userId' => 'alice', 'text' => 't', 'vector' => [1.0]]]);
+        $store->clear();
+        $store->clearUser('alice');
+
+        // While the cooldown holds, further calls must not retry the factory.
+        self::assertFalse($store->available());
+        self::assertNull($store->get('alice', 'some text'));
+    }
+
+    /** A failing ICache (backend dies after creation) behaves the same way. */
+    public function testFailingCacheInstanceIsTreatedAsUnavailable(): void {
+        $cache = new class implements \OCP\ICache {
+            public function get(string $key): mixed { throw new \RuntimeException('backend gone'); }
+            public function set(string $key, mixed $value, int $ttl = 0): bool { throw new \RuntimeException('backend gone'); }
+            public function hasKey(string $key): bool { throw new \RuntimeException('backend gone'); }
+            public function remove(string $key): bool { throw new \RuntimeException('backend gone'); }
+            public function clear(string $prefix = ''): bool { throw new \RuntimeException('backend gone'); }
+            public static function isAvailable(): bool { return true; }
+        };
+        $cacheFactory = $this->createMock(\OCP\ICacheFactory::class);
+        $cacheFactory->method('createDistributed')->willReturn($cache);
+        $config = $this->createMock(AppConfig::class);
+        $config->method('get')->willReturn('nomic-embed-text');
+        $config->method('ollamaUrl')->willReturn('http://127.0.0.1:11434');
+
+        $store = new EmbeddingCache($cacheFactory, $config, $this->createMock(LoggerInterface::class));
+
+        self::assertTrue($store->available());
+        self::assertNull($store->get('alice', 'text'));
+        $store->putMany([['userId' => 'alice', 'text' => 't', 'vector' => [1.0]]]);
+        // The first failing call already tripped the cooldown.
+        self::assertFalse($store->available());
+    }
+
+    /** After the cooldown the same instance recovers once the backend is back. */
+    public function testCacheRecoversAfterCooldown(): void {
+        $values = [];
+        $healthy = new class($values) implements \OCP\ICache {
+            public function __construct(private array &$values) {
+            }
+            public function get(string $key): mixed {
+                return $this->values[$key]['value'] ?? null;
+            }
+            public function set(string $key, mixed $value, int $ttl = 0): bool {
+                $this->values[$key] = ['ttl' => $ttl, 'value' => $value];
+                return true;
+            }
+            public function hasKey(string $key): bool {
+                return isset($this->values[$key]);
+            }
+            public function remove(string $key): bool {
+                unset($this->values[$key]);
+                return true;
+            }
+            public function clear(string $prefix = ''): bool {
+                foreach (array_keys($this->values) as $key) {
+                    if ($prefix === '' || str_starts_with($key, $prefix)) {
+                        unset($this->values[$key]);
+                    }
+                }
+                return true;
+            }
+            public static function isAvailable(): bool {
+                return true;
+            }
+        };
+        $calls = 0;
+        $cacheFactory = $this->createMock(\OCP\ICacheFactory::class);
+        $cacheFactory->method('createDistributed')->willReturnCallback(
+            static function () use (&$calls, $healthy): \OCP\ICache {
+                $calls++;
+                // First attempt simulates the outage, later ones the recovery.
+                if ($calls === 1) {
+                    throw new \RuntimeException('redis connection refused');
+                }
+                return $healthy;
+            }
+        );
+        $config = $this->createMock(AppConfig::class);
+        $config->method('get')->willReturn('nomic-embed-text');
+        $config->method('ollamaUrl')->willReturn('http://127.0.0.1:11434');
+
+        $store = new EmbeddingCache($cacheFactory, $config, $this->createMock(LoggerInterface::class));
+        self::assertNull($store->get('alice', 'text'));
+
+        // Simulate the cooldown elapsing (15 s in production) without waiting.
+        $prop = new \ReflectionProperty(EmbeddingCache::class, 'unavailableUntil');
+        $prop->setAccessible(true);
+        $prop->setValue($store, 0);
+
+        $store->putMany([['userId' => 'alice', 'text' => 'recovered', 'vector' => [1.0, 2.0]]]);
+        self::assertSame(['vector' => [1.0, 2.0], 'dimension' => 2], $store->get('alice', 'recovered'));
+        self::assertGreaterThanOrEqual(2, $calls);
+    }
 }

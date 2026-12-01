@@ -13,16 +13,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: '.nvmrc'
           cache: npm
 
       - name: Set up PHP
-        uses: shivammathur/setup-php@v2
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
         with:
           php-version: '8.2'
           extensions: mbstring, curl, zip
@@ -66,11 +66,31 @@ jobs:
           # archive users download.
           cp "eva_ai-${version}.tar.gz" "eva_ai-${RELEASE_TAG}.tar.gz"
 
+      # Issue #987: every release ships a machine-readable SBOM built from the
+      # production lockfiles inside the archive plus SHA-256 checksums, and the
+      # pipeline verifies the artifact corresponds to its tag before publish.
+      - name: Generate SBOM and checksums
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          php tools/generate-sbom.php --root=release/eva_ai --out="eva_ai-${version}.sbom.cdx.json"
+          sha256sum \
+            "eva_ai-${version}.tar.gz" \
+            "eva_ai-${RELEASE_TAG}.tar.gz" \
+            "eva_ai-${version}.sbom.cdx.json" > SHA256SUMS
+          tools/verify-release.sh "eva_ai-${version}.tar.gz" \
+            --sums SHA256SUMS --version "$version" \
+            --sbom "eva_ai-${version}.sbom.cdx.json"
+
       - name: Publish archive
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
-          files: eva_ai-*.tar.gz
+          files: |
+            eva_ai-*.tar.gz
+            eva_ai-*.sbom.cdx.json
+            SHA256SUMS
 
   appstore:
     name: Publish to Nextcloud App Store
