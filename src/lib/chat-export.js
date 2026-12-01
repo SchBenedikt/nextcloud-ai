@@ -107,7 +107,9 @@ export function createChatArchive(chats, { format = 'md', ...options } = {}) {
 		const file = createChatExport(chat.messages, { ...options, format, title: chat.title || 'Eva chat export' })
 		const id = chat.id.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80) || 'chat'
 		let name = 'chat-' + id + '.' + file.extension
-		if (usedNames.has(name)) name = 'chat-' + id + '-' + (index + 1) + '.' + file.extension
+		for (let suffix = index + 1; usedNames.has(name); suffix++) {
+			name = 'chat-' + id + '-' + suffix + '.' + file.extension
+		}
 		usedNames.add(name)
 		entries[name] = file.content
 	})

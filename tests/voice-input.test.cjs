@@ -62,3 +62,24 @@ test('unsupported browsers, cancellation and permission errors are handled', () 
 	assert.equal(denied.service.start(), false)
 	assert.deepEqual(denied.calls.errors, ['unavailable'])
 })
+
+test('delayed callbacks from a cancelled session cannot affect a new one', () => {
+	const { service, calls } = fixture()
+	assert.equal(service.start('first'), true)
+	const first = calls.instances[0]
+	assert.equal(service.cancel(), true)
+	assert.equal(service.start('second'), true)
+	const second = calls.instances[1]
+	assert.equal(service.recording, true)
+	// Late events from the cancelled first recognition must be ignored.
+	first.onresult({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: 'stale text' } }] })
+	first.onerror({ error: 'network' })
+	first.onend()
+	assert.equal(service.recording, true)
+	assert.equal(calls.final.length, 1)
+	assert.equal(calls.final[0][1].cancel, true)
+	assert.deepEqual(calls.errors, [])
+	// The active session still works normally.
+	second.onresult({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'live' } }] })
+	assert.deepEqual(calls.interim.slice(-1), ['live'])
+})
