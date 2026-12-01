@@ -28,3 +28,33 @@ errors are exported.
 This mechanism makes failures durable and observable; it does not replace
 operator backups or a restore/delete rehearsal. Cross-database and production
 recovery evidence remains an open rollout gate.
+
+## Retry and fencing verification
+
+`tests/AccountErasureRetryTest.php` (issue #981) now covers the retry and
+fencing contract at the unit level:
+
+- the durable record stores only a purpose-separated owner hash and the
+  Nextcloud-encrypted account ID (no raw user ID, chat, file, prompt,
+  credential, or vector payload), and tampered or malformed records are
+  rejected on decrypt;
+- a failing cleanup step is retried: every idempotent step replays, the
+  record is rescheduled with `last_error = step_<name>` instead of being
+  completed, and the next claim converges to record deletion;
+- the retry delay is bounded exponential backoff (base `30 * 2^attempts`,
+  exponent capped, plus jitter — never more than ~17 hours);
+- invalid reason codes are sanitized to `cleanup_failed`;
+- `VectorOwnerFenceRepository::beginErasure` commits the `blocked` owner
+  state, after which `lockOpen`/`mutateOpen` reject stale worker writes with
+  `owner_erased`;
+- remote vector erasure is enqueued as a `pending` `delete_generation` outbox
+  intent and is only marked `delivered` by the lease-holding worker.
+
+These tests script the SQL statement sequence, so they verify the retry,
+lease and fencing logic rather than executing it: they have not run against
+SQLite, MariaDB or PostgreSQL. Still requiring the staging deletion rehearsal
+(tests/runtime/account-erasure.php plus a real account deletion) are the
+cross-database claim/lease behavior under concurrency, the OpenMetrics
+`account_cleanup_pending`/`oldest_age` exports against live data, actual
+Qdrant collection deletion acknowledgement, and restore/delete recovery
+evidence.
