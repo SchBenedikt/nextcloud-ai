@@ -19,6 +19,9 @@ create a separate public metrics endpoint or background poller.
 | `nextcloud_eva_ai_provider_completion_duration_ms` | `provider`, `quantile` | Approximate successful provider completion latency by fixed provider type. |
 | `nextcloud_eva_ai_retrieval_stage_duration_ms` | `backend`, `stage`, `quantile` | Approximate retrieval-stage duration quantiles on successful chat requests. |
 | `nextcloud_eva_ai_rag_request_duration_ms` | `outcome`, `quantile` | Approximate end-to-end EVA request duration quantiles for completed, failed and interrupted requests. |
+| `nextcloud_eva_ai_operation_duration_ms_bucket` | `operation`, `le` | Cumulative seven-day chat-completion and slow-tool duration bucket counts. |
+| `nextcloud_eva_ai_provider_completion_duration_ms_bucket` | `provider`, `le` | Cumulative seven-day provider completion duration bucket counts by fixed provider type. |
+| `nextcloud_eva_ai_rag_request_duration_ms_bucket` | `outcome`, `le` | Cumulative seven-day whole-request duration bucket counts by outcome. |
 | `nextcloud_eva_ai_index_run_duration_ms` | `mode`, `outcome`, `quantile` | Approximate seven-day duration quantiles for bounded background indexing runs. |
 | `nextcloud_eva_ai_index_run_file_chunks_per_second` | `mode`, `outcome`, `quantile` | Approximate file chunk throughput quantiles measured over the file-indexing phase. |
 | `nextcloud_eva_ai_chat_store_lock_wait_ms` | `mode`, `outcome`, `quantile` | Approximate wait quantiles for chat-store lock operations that encountered contention. |
@@ -82,6 +85,34 @@ renderer does not emit histogram `_bucket`, `_sum` or `_count` series. These
 families therefore expose bucket counts as gauges rather than claiming to be
 native Prometheus histograms.
 
+## Aggregatable latency buckets
+
+Three `_bucket` families complement the bounded quantile gauges with
+cumulative counts that can be aggregated across the fleet. Each emits one
+gauge sample per fixed `le` boundary per series; because the family name ends
+in `_bucket` and the `le` label carries the upper bound, Prometheus
+`histogram_quantile()` can consume the series directly (e.g.
+`histogram_quantile(0.95, nextcloud_eva_ai_rag_request_duration_ms_bucket)`).
+
+- Boundaries are fixed at 100, 250, 500, 1000, 2500, 5000, 10000, 30000,
+  60000, 120000 and 300000 ms, plus `+Inf`. Units are milliseconds of
+  `duration_ms`; values are sample counts, not durations.
+- Counts cover the full trailing seven-day window with no per-scrape row cap,
+  unlike the quantile gauges' newest-5,000 sample. They read the same
+  `eva_ai_usage` rows, so retention (365 days) and account-erasure cleanup
+  apply unchanged; the window simply expires old rows.
+- Labels stay bounded: `outcome` has three values, `operation` two,
+  `provider` three fixed types. No account, model, chat or content labels.
+- Each series costs one grouped `COUNT(*)` query per scrape (eight queries
+  total across the three families), all bounded by the `created_at` index.
+  Scrape overhead is proportional to distinct `duration_ms` bucket rows, not
+  to request volume.
+- Limitations: counts are a trailing-window snapshot, not a counter, so use
+  `histogram_quantile()` on the instant vector rather than `rate()`; zero
+  samples in the window still emit zero-valued buckets for successfully
+  queried series; a failed query omits that series entirely rather than
+  reporting fake zeros.
+
 Whole-request duration starts when `RagService` begins processing a normal or
 streamed chat request and ends when it returns a final response, confirmation,
 error or interrupted stream. It includes retrieval, model calls and tool work;
@@ -133,6 +164,27 @@ logger controls whether events are collected and applies the configured
 diagnostics threshold. Event names are fixed; event IDs carry only the trace,
 span and parent-span IDs. No account identifier, prompt, answer, query, path,
 model name or provider URL is added to these events.
+
+Chat requests additionally emit bounded child spans through the same
+allowlisted `TraceContext::span()` mechanism:
+
+| Span | Covers |
+| --- | --- |
+| `provider.chat` | One provider chat-completion call, including streamed consumption. |
+| `provider.followups` | The optional follow-up suggestion completion. |
+| `tool.execute` | One agent tool execution inside the chat loop. |
+| `chat.store` | A locked chat-history append/turn write when a trace is active. |
+| `usage.write` | The bounded usage-metric record for the request. |
+| `database.sql_dense_page` | One keyset SQL page fetch during dense retrieval. |
+
+Spans nest under the request span, propagate a fresh child W3C `spanId` to
+downstream `traceparent` headers while open, and always close in `finally`
+blocks — including on exceptions, cancellations and aborted streams. A new
+`TraceContext::spanGenerator()` keeps a span open for the full lifetime of a
+streamed provider call instead of closing when the generator is created. All
+span names come from a fixed allowlist; unknown names pass through without
+emitting events, and span payloads remain free of prompts, answers, queries,
+paths, credentials and provider URLs.
 
 Each retrieval and query-embedding event gets a child W3C span ID. The exact
 generation embedding request now receives that child `traceparent`, matching

@@ -1,0 +1,112 @@
+{
+    "version": 1,
+    "corpus_version": "2026-12-01.1",
+    "title": "EVA multilingual retrieval corpus (synthetic, privacy-safe)",
+    "description": "Frozen synthetic corpus for Issue #979. Documents are hand-written fixture files covering German and English prose, a table document, an email-style thread, exact identifiers, domain phrases and a bilingual onboarding guide, plus unrelated distractor documents. No real personal data, tenant data or production content is included. queries.json holds judged multilingual queries with graded document-level relevance. files maps every corpus file (except this manifest) to its SHA-256; corpus_sha256 is the SHA-256 over the sorted 'path<TAB>hash' lines. Regenerate hashes with: php tests/runtime/retrieval-corpus-eval.php --write-manifest",
+    "embedding_space": "deterministic-bow-hash-v1",
+    "documents": {
+        "1": {
+            "file": "docs/de-vertriebsbericht-2026-q3.md",
+            "title": "Vertriebsbericht Q3 2026",
+            "language": "de",
+            "kind": "prose"
+        },
+        "2": {
+            "file": "docs/en-quarterly-review.md",
+            "title": "Quarterly Review Notes",
+            "language": "en",
+            "kind": "prose"
+        },
+        "3": {
+            "file": "docs/de-lager-bestandsliste.md",
+            "title": "Lager-Bestandsliste",
+            "language": "de",
+            "kind": "table"
+        },
+        "4": {
+            "file": "docs/de-support-email-thread.md",
+            "title": "Server-Wartungs-E-Mail",
+            "language": "de",
+            "kind": "email"
+        },
+        "5": {
+            "file": "docs/de-rechnungsarchiv-2026.md",
+            "title": "Rechnungsarchiv 2026",
+            "language": "de",
+            "kind": "identifiers"
+        },
+        "6": {
+            "file": "docs/en-incident-runbook.md",
+            "title": "Incident Response Runbook",
+            "language": "en",
+            "kind": "runbook"
+        },
+        "7": {
+            "file": "docs/de-projektstatus-notizen.md",
+            "title": "Projektstatus-Notizen",
+            "language": "de",
+            "kind": "prose"
+        },
+        "8": {
+            "file": "docs/en-vendor-contract-summary.md",
+            "title": "Vendor Contract Summary",
+            "language": "en",
+            "kind": "prose"
+        },
+        "9": {
+            "file": "docs/mixed-onboarding-leitfaden.md",
+            "title": "Onboarding-Leitfaden / Guide",
+            "language": "mixed",
+            "kind": "bilingual"
+        },
+        "10": {
+            "file": "docs/de-garten-notizen.md",
+            "title": "Herbstgarten-Notizen",
+            "language": "de",
+            "kind": "distractor"
+        },
+        "11": {
+            "file": "docs/en-reiseplan-lissabon.md",
+            "title": "Weekend Trip Lisbon",
+            "language": "en",
+            "kind": "distractor"
+        },
+        "12": {
+            "file": "docs/de-kochrezepte.md",
+            "title": "Kochrezepte-Sammlung",
+            "language": "de",
+            "kind": "distractor"
+        },
+        "13": {
+            "file": "docs/en-buchclub-liste.md",
+            "title": "Book Club Reading List",
+            "language": "en",
+            "kind": "distractor"
+        },
+        "14": {
+            "file": "docs/de-teammeeting-protokoll.md",
+            "title": "Teamrunde-Protokoll 06.10.2026",
+            "language": "de",
+            "kind": "distractor"
+        }
+    },
+    "files": {
+        "docs/de-garten-notizen.md": "85cdd46cb4ffdc0cf05955abfdcd99723117d3b4166344a1e86263ffd7aca92c",
+        "docs/de-kochrezepte.md": "37fd865cb64a3e848d00ac27346a94d23f66149d8e510c95ade353c6b5ff3904",
+        "docs/de-lager-bestandsliste.md": "3255ebcb9a6533fd01acd95833fc3797f83f99e75dcadc2868964c4dea1a3310",
+        "docs/de-projektstatus-notizen.md": "e4eea0f1170e260aa76dc1fde1ebc1b176e69c7471cc4fdef7d10641041c615f",
+        "docs/de-rechnungsarchiv-2026.md": "fba225fd78cbb1c2e67a684f52eaca361813987956d6bbfc9a14acce871726d8",
+        "docs/de-support-email-thread.md": "614cefccdadfca3520f2343caaf00eec548e81f2230dd71e546e9838bbccab5a",
+        "docs/de-teammeeting-protokoll.md": "2ee2e60282b65491aeceaa46ac42853a43c7bcb83d0bf343448c12d0daacd616",
+        "docs/de-vertriebsbericht-2026-q3.md": "40275dbdb26c9564d60c0e7c5b53371dac366ba0510a031bae36256173a294bf",
+        "docs/en-buchclub-liste.md": "ac12159be0f14ad6e33feb6ecd6a125a9f5d38674d342e6555822b238318f039",
+        "docs/en-incident-runbook.md": "53446ce36b1c637820b8af593098689d35df5a5fd38363cb2b41fdd9e0a7a078",
+        "docs/en-quarterly-review.md": "0c90ba49f8717db483df6b72c9562189cec492dfe8fbd24e6563a0237e00a59c",
+        "docs/en-reiseplan-lissabon.md": "7eb674480d277801566f61d33678fd48730531f9325d57148daa51778aeaf245",
+        "docs/en-vendor-contract-summary.md": "21525f25ad053183edd3d5887cca410e8d487c589bf1d20e6faf08dd646ea28e",
+        "docs/mixed-onboarding-leitfaden.md": "2307785080aa5c31e10501455dd4959becc0a84b495aebe8cc52d9247047a605",
+        "queries.json": "f0405d41637a730d10c3fbcbb1fb28993086e40d84ce29a4efde3262404a4569"
+    },
+    "corpus_sha256": "d564fa5dbf7a85d768dd9a6c2f2076ef0057735c95d4ee620e04e3045c1ade6f",
+    "queries_sha256": "f0405d41637a730d10c3fbcbb1fb28993086e40d84ce29a4efde3262404a4569"
+}

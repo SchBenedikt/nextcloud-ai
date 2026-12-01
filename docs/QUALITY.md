@@ -386,3 +386,73 @@ at the user's request to defer tests/PR checks. Normal file indexing and chat
 search still use `sql_legacy`; SQL generation build and verification do not yet
 prove search cutover, ranking quality, background incremental updates or
 cross-database behavior. No retrieval activation is claimed.
+
+## Frozen multilingual retrieval corpus (Issue #979)
+
+The lexical stand-in in `tests/RagQualityEvaluationTest.php` uses small inline
+fixtures. For corpus-level evidence, EVA ships a **frozen, privacy-safe
+synthetic corpus** under `tests/fixtures/retrieval-corpus/`:
+
+* `manifest.json` — corpus version, per-file SHA-256 map and a single
+  `corpus_sha256` over all corpus files. The loader refuses to run when any
+  fixture changed without a manifest update, so the corpus cannot drift
+  silently.
+* `docs/*.md` — 14 hand-written synthetic documents: German and English prose,
+  a table document, an email-style thread, a document of exact identifiers
+  (invoice numbers, ticket IDs, a UUID, ISO/German dates), a domain runbook,
+  a bilingual onboarding guide and unrelated distractor documents. All names,
+  addresses and identifiers are fictitious; no tenant or personal data.
+* `queries.json` — 20 judged queries in German and English across the
+  categories `semantic`, `table`, `email`, `exact_identifier`, `phrase`,
+  `domain` and `multilingual`, each with graded document-level relevance.
+
+### Running the evaluation
+
+```bash
+# Corpus integrity check + stats (no Nextcloud needed):
+php tests/runtime/retrieval-corpus-eval.php --check
+
+# After intentionally editing fixtures, refresh the frozen hashes:
+php tests/runtime/retrieval-corpus-eval.php --write-manifest
+
+# Metric evaluation through the real Searcher retrieval path:
+vendor/bin/phpunit --bootstrap tests/bootstrap.php \
+  tests/RetrievalCorpusEvaluationTest.php
+```
+
+The PHPUnit suite chunks every document with the production `Chunker`, stores
+the chunks with the deterministic `deterministic-bow-hash-v1` embedding
+stand-in, and runs the real `Searcher` twice per query: once as the current
+**hybrid baseline** (BM25 + dense cosine + RRF + diversification) and once as
+the **lexical-only baseline** (embedding provider unavailable). It reports
+recall@5/10, MRR, nDCG@10, distinct documents @10, citation accuracy and
+isolation violations overall, per query language and per category, and prints
+the corpus/queries hashes with every run.
+
+### Metrics and gates
+
+Document-level metrics: recall@5 and recall@10 (fraction of judged relevant
+documents in the top-k distinct documents), MRR (first relevant document),
+graded nDCG@10, diversity (distinct documents per 10 results, duplicate chunk
+rate) and citation accuracy (fraction of returned chunks whose content occurs
+verbatim in the attributed document). Any result outside the corpus fails the
+run. Regression floors are defined in the test source: recall@10 ≥ 0.80,
+MRR ≥ 0.50, nDCG@10 ≥ 0.50, citation accuracy = 1.0 for both baselines, and
+the hybrid baseline must stay within 0.10 of the lexical baseline on
+recall@10 and MRR.
+
+### Current status
+
+Baseline numbers pending a run with real embeddings. The checked-in
+expectation is that the deterministic stand-in cannot match synonyms,
+paraphrases or cross-lingual equivalents; it exercises the full hybrid code
+path (vector decode, cosine, RRF fusion, diversification) but is not a
+semantic model. First local run (2026-12-01, corpus_sha256 d564fa5d…):
+hybrid recall@10 = 1.000 / MRR = 0.929 / nDCG@10 = 0.943; lexical-only
+recall@10 = 0.950 / MRR = 0.925 / nDCG@10 = 0.927. Notable finding: the
+lexical-only baseline scores 0 on the bare UUID query
+(`7f3c9a2e-4b1d-…`) because BM25 exact-token matching cannot match tokens
+embedded in longer alphanumeric identifiers, while the hybrid path recovers
+it through the dense rank. For production-grade comparisons against real
+embedding models, Qdrant ANN and live chat latency, use the explicit
+live-snapshot flow in [RETRIEVAL-BENCHMARK.md](RETRIEVAL-BENCHMARK.md).
