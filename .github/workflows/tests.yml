@@ -291,8 +291,10 @@ jobs:
         # Previous supported release lines (issue #994). Keep this list in
         # sync with the supported upgrade window in docs/CI.md: each entry is
         # a published tag whose stored chats, settings and migration state a
-        # user could realistically still be running.
-        previous: ['v1.20.50', 'v1.16.99']
+        # user could realistically still be running. v1.16.97-99 are excluded:
+        # their Version115000 migration indexes a nonexistent `status` column
+        # and aborts every install, so no instance can actually run them.
+        previous: ['v1.20.50', 'v1.16.96']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
