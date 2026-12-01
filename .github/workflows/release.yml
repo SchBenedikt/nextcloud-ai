@@ -126,7 +126,7 @@ jobs:
           diff -u registered.pub local.pub
 
       - name: Publish signed archive to Nextcloud App Store
-        uses: R0Wi/nextcloud-appstore-push-action@a011fe619bcf6e77ddebc96f9908e1af4071b9c1
+        uses: R0Wi/nextcloud-appstore-push-action@ad2020a77eb694e8fe145d2ebd6bc21c246240fd
         with:
           app_name: eva_ai
           appstore_token: ${{ secrets.APPSTORE_TOKEN }}
