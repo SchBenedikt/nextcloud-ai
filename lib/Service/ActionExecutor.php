@@ -457,9 +457,10 @@ class ActionExecutor {
             ]],
             ['type' => 'function', 'function' => [
                 'name' => 'update_calendar_event',
-                'description' => 'Update an existing calendar event (title, times, location, description, categories, reminder). Use the event id from list_calendar_events.',
+                'description' => 'Update an existing calendar event (title, times, location, description, categories, reminder). Use the event id from list_calendar_events. Recurring occurrences have ids ending in "#occ=..." and update only that single instance; pass scope="series" to change the whole recurring series instead.',
                 'parameters' => ['type' => 'object', 'properties' => [
-                    'event_id' => ['type' => 'string', 'description' => 'id like "personal/event.ics" as returned by list_calendar_events.'],
+                    'event_id' => ['type' => 'string', 'description' => 'id like "personal/event.ics" as returned by list_calendar_events; recurring occurrences include an "#occ=..." suffix.'],
+                    'scope' => ['type' => 'string', 'enum' => ['occurrence', 'series'], 'description' => 'Optional. "series" applies the change to the whole recurring series even when the id addresses one occurrence. Default follows the id.'],
                     'summary' => ['type' => 'string', 'description' => 'New title.'],
                     'start' => ['type' => 'string', 'description' => 'New start, ISO-8601 UTC or plain date.'],
                     'end' => ['type' => 'string', 'description' => 'New end.'],
@@ -471,9 +472,10 @@ class ActionExecutor {
             ]],
             ['type' => 'function', 'function' => [
                 'name' => 'delete_calendar_event',
-                'description' => 'Delete a calendar event. Use only when the user explicitly asks to delete it.',
+                'description' => 'Delete a calendar event. Use only when the user explicitly asks to delete it. Recurring occurrences have ids ending in "#occ=..." and delete only that single instance; pass scope="series" to delete the whole recurring series instead.',
                 'parameters' => ['type' => 'object', 'properties' => [
-                    'event_id' => ['type' => 'string', 'description' => 'id like "personal/event.ics" as returned by list_calendar_events.'],
+                    'event_id' => ['type' => 'string', 'description' => 'id like "personal/event.ics" as returned by list_calendar_events; recurring occurrences include an "#occ=..." suffix.'],
+                    'scope' => ['type' => 'string', 'enum' => ['occurrence', 'series'], 'description' => 'Optional. "series" deletes the whole recurring series even when the id addresses one occurrence. Default follows the id.'],
                 ], 'required' => ['event_id']],
             ]],
             ['type' => 'function', 'function' => [
