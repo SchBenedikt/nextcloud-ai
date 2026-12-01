@@ -137,20 +137,13 @@ class IndexTextExtractor {
     private function extractFile(File $file): string {
         $mime = $file->getMimeType() ?? '';
         $name = strtolower($file->getName());
-
-        if (str_starts_with($mime, 'text/')) {
-            $raw = $this->readFile($file);
-            if ($mime === 'text/html' || $mime === 'application/xhtml+xml' || str_ends_with($name, '.html') || str_ends_with($name, '.htm')) {
-                return $this->htmlText($raw);
-            }
-            // text/* bytes can still be a non-UTF-8 encoding in practice.
-            return $this->normalize($this->toUtf8($raw ?? ''));
-        }
-
         $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
 
         // Saved mail (.eml), a web archive (.mhtml/.mht) and a mailbox (.mbox).
-        // All three are MIME containers, so one reader covers them.
+        // All three are MIME containers, so one reader covers them. The
+        // extension check must run before the generic text/* branch: external
+        // storage often reports these files as text/plain, which would
+        // otherwise index the raw MIME markup instead of the message text.
         if (in_array($ext, ['eml', 'mht', 'mhtml', 'mbox'], true)
             || in_array($mime, ['message/rfc822', 'application/mbox', 'application/x-mimearchive', 'multipart/related'], true)) {
             return $ext === 'mbox' || $mime === 'application/mbox'
@@ -159,6 +152,8 @@ class IndexTextExtractor {
         }
 
         // Jupyter notebooks: cells in JSON, markdown and code kept apart.
+        // Same reasoning as above: a notebook reported as text/plain must
+        // still reach the cell-aware parser.
         if ($ext === 'ipynb' || in_array($mime, ['application/x-ipynb+json', 'application/vnd.jupyter'], true)) {
             $text = $this->notebookText($this->readFile($file));
             if (trim($text) !== '') {
@@ -166,6 +161,15 @@ class IndexTextExtractor {
             }
             // A notebook that does not parse is not worth a second attempt.
             return '';
+        }
+
+        if (str_starts_with($mime, 'text/')) {
+            $raw = $this->readFile($file);
+            if ($mime === 'text/html' || $mime === 'application/xhtml+xml' || str_ends_with($name, '.html') || str_ends_with($name, '.htm')) {
+                return $this->htmlText($raw);
+            }
+            // text/* bytes can still be a non-UTF-8 encoding in practice.
+            return $this->normalize($this->toUtf8($raw ?? ''));
         }
 
         $ocrMime = in_array($mime, self::OCR_IMAGE_MIMES, true)
