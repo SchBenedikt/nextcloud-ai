@@ -8,7 +8,10 @@ use OCP\Diagnostics\IEventLogger;
 
 /** Short-lived correlation context for one chat execution. */
 final class TraceContext {
-    private const NATIVE_SPANS = ['chat.request', 'chat.stream', 'retrieval', 'retrieval.embedding', 'database.sql_dense_page'];
+    private const NATIVE_SPANS = [
+        'chat.request', 'chat.stream', 'retrieval', 'retrieval.embedding', 'database.sql_dense_page',
+        'provider.chat', 'provider.followups', 'tool.execute', 'chat.store', 'usage.write',
+    ];
 
     private ?string $traceId = null;
     private ?string $spanId = null;
@@ -104,6 +107,25 @@ final class TraceContext {
             $this->traceId = $previous;
             $this->spanId = $previousSpanId;
             $this->retrievalMeasurements = $previousMeasurements;
+        }
+    }
+
+    /** Run a named child span around a streamed operation; the span stays open while the generator is consumed. */
+    public function spanGenerator(string $name, callable $operation): \Generator {
+        if ($this->traceId === null || !in_array($name, self::NATIVE_SPANS, true)
+            || $name === 'chat.request' || $name === 'chat.stream') {
+            yield from $operation();
+            return;
+        }
+
+        $parentSpanId = $this->spanId;
+        $this->spanId = $this->randomHex(8);
+        $eventId = $this->startNativeSpan($name, $parentSpanId);
+        try {
+            yield from $operation();
+        } finally {
+            $this->endNativeSpan($eventId);
+            $this->spanId = $parentSpanId;
         }
     }
 
