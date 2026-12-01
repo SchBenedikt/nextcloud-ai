@@ -4,42 +4,153 @@ const xmlEscape = (value) => String(value ?? '')
 	.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
 	.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' })[char])
 
-function markdownParagraphs(markdown) {
-	const paragraphs = []
-	let inCode = false
-	for (const line of String(markdown).split(/\r?\n/)) {
-		if (/^\s*```/.test(line)) {
-			inCode = !inCode
+const HTTP_URL = /^https?:\/\/\S+$/i
+const MAX_DOCX_LINKS = 500
+const DOCX_CONTENT_WIDTH = 9360
+
+/** Split a Markdown table row into trimmed cells (`\|` stays literal). */
+function splitTableCells(line) {
+	const trimmed = String(line).trim().replace(/^\|/, '').replace(/\|$/, '')
+	return trimmed.split('|').map(cell => cell.trim().replace(/\\\|/g, '|'))
+}
+
+/** A delimiter row consists only of `:`, `-` and `|` with at least one dash. */
+function isTableDelimiter(line) {
+	const trimmed = String(line).trim()
+	if (!trimmed.includes('-')) return false
+	return splitTableCells(trimmed).every(cell => /^:?-+:?$/.test(cell))
+}
+
+/**
+ * Parse inline Markdown into styled runs for OOXML. Runs carry text plus
+ * bold/italic/code flags and an optional http(s) href; unsafe or
+ * non-hyperlink destinations degrade to their visible text.
+ */
+function parseInlineRuns(source) {
+	const runs = []
+	const push = (text, format = {}) => {
+		if (text) runs.push({ text: String(text), ...format })
+	}
+	const src = String(source ?? '')
+	let i = 0
+	let plain = ''
+	const flush = () => { if (plain) { push(plain); plain = '' } }
+	while (i < src.length) {
+		const rest = src.slice(i)
+		let match = rest.match(/^!\[([^\]]*)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/)
+			|| rest.match(/^\[([^\]]+)\]\(\s*([^)\s]+)(?:\s+"[^"]*")?\s*\)/)
+		if (match) {
+			flush()
+			const label = match[1] || match[2]
+			const url = match[2]
+			if (HTTP_URL.test(url)) push(label, { href: url })
+			else push(label + ' (' + url + ')')
+			i += match[0].length
 			continue
 		}
-		if (inCode) {
-			paragraphs.push({ text: line || ' ', style: 'CodeBlock' })
+		if ((match = rest.match(/^`([^`]+)`/))) {
+			flush()
+			push(match[1], { code: true })
+			i += match[0].length
+			continue
+		}
+		if ((match = rest.match(/^\*\*([^*]+)\*\*/) || rest.match(/^__([^_]+)__/))) {
+			flush()
+			for (const run of parseInlineRuns(match[1])) runs.push({ ...run, bold: true })
+			i += match[0].length
+			continue
+		}
+		if ((match = rest.match(/^\*([^*]+)\*/) || rest.match(/^_([^_]+)_/))) {
+			flush()
+			for (const run of parseInlineRuns(match[1])) runs.push({ ...run, italic: true })
+			i += match[0].length
+			continue
+		}
+		plain += src[i]
+		i++
+	}
+	flush()
+	return runs
+}
+
+/**
+ * Split Markdown into block-level structures: headings, paragraphs, fenced
+ * code, quotes, tables and (possibly nested) lists. Anything unrecognized
+ * stays a plain paragraph, which is the safe fallback for unsupported
+ * constructs.
+ */
+function markdownBlocks(markdown) {
+	const blocks = []
+	const lines = String(markdown).split(/\r?\n/)
+	let i = 0
+	const columns = (text) => String(text).replace(/\t/g, '    ').length
+	while (i < lines.length) {
+		const line = lines[i]
+		if (/^\s*```/.test(line)) {
+			const code = []
+			i++
+			while (i < lines.length && !/^\s*```/.test(lines[i])) { code.push(lines[i]); i++ }
+			i++
+			blocks.push({ type: 'code', lines: code })
+			continue
+		}
+		if (line.includes('|') && i + 1 < lines.length && isTableDelimiter(lines[i + 1])) {
+			const header = splitTableCells(line)
+			const rows = []
+			i += 2
+			while (i < lines.length && lines[i].trim() !== '' && lines[i].includes('|')) {
+				rows.push(splitTableCells(lines[i]))
+				i++
+			}
+			blocks.push({ type: 'table', header, rows })
+			continue
+		}
+		const heading = line.match(/^(#{1,6})\s+(.*)$/)
+		if (heading) {
+			blocks.push({ type: 'heading', level: heading[1].length, text: heading[2] })
+			i++
 			continue
 		}
 		if (!line.trim()) {
-			paragraphs.push({ text: ' ', style: 'Normal' })
+			blocks.push({ type: 'space' })
+			i++
 			continue
 		}
-		const heading = line.match(/^(#{1,3})\s+(.*)$/)
-		if (heading) {
-			paragraphs.push({ text: heading[2], style: heading[1].length === 1 ? 'Title' : 'Heading' + (heading[1].length - 1) })
+		if (/^\s*>/.test(line)) {
+			const quote = []
+			while (i < lines.length && /^\s*>/.test(lines[i])) {
+				quote.push(lines[i].replace(/^\s*>\s?/, ''))
+				i++
+			}
+			blocks.push({ type: 'quote', lines: quote })
 			continue
 		}
-		const image = line.match(/^!\[([^\]]*)\]\((https?:\/\/[^)]+)\)$/)
-		if (image) {
-			paragraphs.push({ text: image[1] ? image[1] + ' (' + image[2] + ')' : image[2], style: 'Normal' })
+		const item = line.match(/^(\s*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/)
+		if (item) {
+			const items = []
+			// Track marker content indents so nested items keep their depth.
+			const stack = []
+			while (i < lines.length) {
+				const current = lines[i].match(/^(\s*)([-*+]|\d{1,9}[.)])[ \t]+(.*)$/)
+				if (!current) break
+				const indent = columns(current[1])
+				const marker = current[2]
+				const gapMatch = lines[i].slice(current[1].length + marker.length).match(/^[ \t]*/)
+				const gap = columns(gapMatch ? gapMatch[0] : ' ') || 1
+				const contentIndent = indent + marker.length + gap
+				while (stack.length && stack[stack.length - 1].contentIndent > indent) stack.pop()
+				const level = Math.min(8, stack.length)
+				stack.push({ indent, contentIndent })
+				items.push({ level, ordered: /^\d/.test(marker), text: current[3] })
+				i++
+			}
+			blocks.push({ type: 'list', items })
 			continue
 		}
-		const link = line.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/)
-		let text = image ? image[1] : link ? link[1] + ' (' + link[2] + ')' : line
-		let style = 'Normal'
-		if (/^\s*>/.test(text)) { text = text.replace(/^\s*>\s?/, ''); style = 'Quote' }
-		else if (/^\s*[-*+]\s+/.test(text)) text = '• ' + text.replace(/^\s*[-*+]\s+/, '')
-		else if (/^\s*\d+[.)]\s+/.test(text)) text = text.replace(/^\s*(\d+)[.)]\s+/, '$1. ')
-		text = text.replace(/`([^`]+)`/g, '$1').replace(/\*\*([^*]+)\*\*/g, '$1').replace(/\*([^*]+)\*/g, '$1').replace(/_([^_]+)_/g, '$1')
-		paragraphs.push({ text, style })
+		blocks.push({ type: 'paragraph', text: line })
+		i++
 	}
-	return paragraphs
+	return blocks
 }
 
 function crc32(bytes) {
@@ -116,16 +227,142 @@ export function createChatArchive(chats, { format = 'md', ...options } = {}) {
 	return zipStore(entries)
 }
 
+const DOCX_HEADING_STYLES = { 1: 'Title', 2: 'Heading1', 3: 'Heading2', 4: 'Heading3', 5: 'Heading4', 6: 'Heading5' }
+
+/**
+ * Serialize styled runs to OOXML. `resolveLink(url)` returns a relationship
+ * id or null when the link budget is exhausted; exhausted links degrade to
+ * their visible text plus the URL.
+ */
+function docxRunsXml(runs, resolveLink) {
+	return runs.map((run) => {
+		const props = []
+		if (run.bold) props.push('<w:b/>')
+		if (run.italic) props.push('<w:i/>')
+		if (run.code) props.push('<w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/><w:sz w:val="20"/>')
+		const text = '<w:t xml:space="preserve">' + xmlEscape(run.text) + '</w:t>'
+		if (run.href && typeof resolveLink === 'function') {
+			const relId = resolveLink(run.href)
+			if (relId) {
+				return '<w:hyperlink r:id="' + relId + '" w:history="1"><w:r>'
+					+ '<w:rPr><w:rStyle w:val="Hyperlink"/>' + props.join('') + '</w:rPr>' + text + '</w:r></w:hyperlink>'
+			}
+		}
+		const fallback = run.href && typeof resolveLink === 'function' ? run.text + ' (' + run.href + ')' : run.text
+		const fallbackText = '<w:t xml:space="preserve">' + xmlEscape(fallback) + '</w:t>'
+		const rPr = props.length ? '<w:rPr>' + props.join('') + '</w:rPr>' : ''
+		return '<w:r>' + rPr + (run.href && typeof resolveLink === 'function' ? fallbackText : text) + '</w:r>'
+	}).join('')
+}
+
+function docxParagraphXml(runsXml, { style = '', numPr = '' } = {}) {
+	const pPr = (style || numPr)
+		? '<w:pPr>' + (style ? '<w:pStyle w:val="' + style + '"/>' : '') + numPr + '</w:pPr>'
+		: ''
+	return '<w:p>' + pPr + runsXml + '</w:p>'
+}
+
+/** Serialize one table block into w:tbl markup with a real grid and borders. */
+function docxTableXml(block, resolveLink) {
+	const rows = [block.header, ...block.rows].filter(Array.isArray)
+	const columns = Math.max(1, ...rows.map(row => row.length))
+	const colWidth = Math.floor(DOCX_CONTENT_WIDTH / columns)
+	const borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV']
+		.map(side => '<w:' + side + ' w:val="single" w:sz="4" w:space="0" w:color="auto"/>').join('')
+	const grid = Array.from({ length: columns }, () => '<w:gridCol w:w="' + colWidth + '"/>').join('')
+	const cellXml = (cell, isHeader) => {
+		const runs = parseInlineRuns(cell)
+		if (isHeader) for (const run of runs) run.bold = true
+		const inner = runs.length ? docxRunsXml(runs, resolveLink) : '<w:r><w:t xml:space="preserve"> </w:t></w:r>'
+		return '<w:tc><w:tcPr><w:tcW w:w="' + colWidth + '" w:type="dxa"/></w:tcPr>'
+			+ docxParagraphXml(inner) + '</w:tc>'
+	}
+	const rowXml = (cells, isHeader) => {
+		const padded = Array.from({ length: columns }, (_, index) => cells[index] ?? '')
+		const headerMark = isHeader ? '<w:trPr><w:tblHeader/></w:trPr>' : ''
+		return '<w:tr>' + headerMark + padded.map(cell => cellXml(cell, isHeader)).join('') + '</w:tr>'
+	}
+	const bodyRows = block.rows.map(row => rowXml(row, false)).join('')
+	return '<w:tbl><w:tblPr><w:tblW w:w="' + DOCX_CONTENT_WIDTH + '" w:type="dxa"/>'
+		+ '<w:tblBorders>' + borders + '</w:tblBorders></w:tblPr>'
+		+ '<w:tblGrid>' + grid + '</w:tblGrid>'
+		+ rowXml(block.header, true) + bodyRows + '</w:tbl>'
+}
+
+function docxNumberingXml() {
+	const bulletGlyphs = ['•', '◦', '▪']
+	const levels = (format, textFor) => Array.from({ length: 9 }, (_, level) => {
+		const indent = 360 + level * 720
+		return '<w:lvl w:ilvl="' + level + '"><w:start w:val="1"/><w:numFmt w:val="' + format + '"/>'
+			+ '<w:lvlText w:val="' + textFor(level) + '"/><w:lvlJc w:val="left"/>'
+			+ '<w:pPr><w:ind w:left="' + indent + '" w:hanging="360"/></w:pPr></w:lvl>'
+	}).join('')
+	const decimalText = (level) => Array.from({ length: level + 1 }, (_, index) => '%' + (index + 1) + '.').join('')
+	return '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+		+ '<w:abstractNum w:abstractNumId="0">' + levels('bullet', level => bulletGlyphs[level % bulletGlyphs.length]) + '</w:abstractNum>'
+		+ '<w:abstractNum w:abstractNumId="1">' + levels('decimal', decimalText) + '</w:abstractNum>'
+		+ '<w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>'
+		+ '<w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>'
+		+ '</w:numbering>'
+}
+
 function createDocx(markdown) {
-	const paragraphs = markdownParagraphs(markdown).map(({ text, style }) => '<w:p><w:pPr><w:pStyle w:val="' + style + '"/></w:pPr><w:r><w:t xml:space="preserve">' + xmlEscape(text) + '</w:t></w:r></w:p>').join('')
-	const documentXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>' + paragraphs + '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'
-	const stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="30"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:rPr><w:b/><w:sz w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="CodeBlock"><w:name w:val="Code Block"/><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:pPr><w:ind w:left="360"/></w:pPr></w:style></w:styles>'
+	// Hyperlink relationships are collected while serializing runs; rId1 is the
+	// styles part and rId2 the numbering part, so links start at rId3.
+	const linkIds = new Map()
+	let linkCount = 0
+	const resolveLink = (url) => {
+		if (linkIds.has(url)) return linkIds.get(url)
+		if (linkCount >= MAX_DOCX_LINKS) return null
+		linkCount++
+		const id = 'rId' + (linkCount + 2)
+		linkIds.set(url, id)
+		return id
+	}
+
+	const body = []
+	for (const block of markdownBlocks(markdown)) {
+		if (block.type === 'space') { body.push('<w:p/>'); continue }
+		if (block.type === 'code') {
+			for (const text of block.lines) {
+				body.push(docxParagraphXml('<w:r><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr><w:t xml:space="preserve">' + xmlEscape(text || ' ') + '</w:t></w:r>', { style: 'CodeBlock' }))
+			}
+			continue
+		}
+		if (block.type === 'table') { body.push(docxTableXml(block, resolveLink)); continue }
+		if (block.type === 'quote') {
+			for (const text of block.lines) body.push(docxParagraphXml(docxRunsXml(parseInlineRuns(text), resolveLink), { style: 'Quote' }))
+			continue
+		}
+		if (block.type === 'list') {
+			for (const item of block.items) {
+				const numPr = '<w:numPr><w:ilvl w:val="' + item.level + '"/><w:numId w:val="' + (item.ordered ? 2 : 1) + '"/></w:numPr>'
+				body.push(docxParagraphXml(docxRunsXml(parseInlineRuns(item.text), resolveLink), { numPr }))
+			}
+			continue
+		}
+		if (block.type === 'heading') {
+			body.push(docxParagraphXml(docxRunsXml(parseInlineRuns(block.text), resolveLink), { style: DOCX_HEADING_STYLES[block.level] || 'Heading2' }))
+			continue
+		}
+		body.push(docxParagraphXml(docxRunsXml(parseInlineRuns(block.text), resolveLink)))
+	}
+
+	const rels = ['<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>',
+		'<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>']
+	for (const [url, id] of linkIds) {
+		rels.push('<Relationship Id="' + id + '" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="' + xmlEscape(url) + '" TargetMode="External"/>')
+	}
+
+	const documentXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><w:body>' + body.join('') + '<w:sectPr><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440"/></w:sectPr></w:body></w:document>'
+	const stylesXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/></w:style><w:style w:type="paragraph" w:styleId="Title"><w:name w:val="Title"/><w:rPr><w:b/><w:sz w:val="36"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading1"><w:name w:val="heading 1"/><w:rPr><w:b/><w:sz w:val="30"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading2"><w:name w:val="heading 2"/><w:rPr><w:b/><w:sz w:val="26"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading3"><w:name w:val="heading 3"/><w:rPr><w:b/><w:sz w:val="23"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading4"><w:name w:val="heading 4"/><w:rPr><w:b/><w:i/><w:sz w:val="21"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Heading5"><w:name w:val="heading 5"/><w:rPr><w:i/><w:sz w:val="20"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="CodeBlock"><w:name w:val="Code Block"/><w:rPr><w:rFonts w:ascii="Consolas" w:hAnsi="Consolas"/></w:rPr></w:style><w:style w:type="paragraph" w:styleId="Quote"><w:name w:val="Quote"/><w:pPr><w:ind w:left="360"/></w:pPr></w:style><w:style w:type="character" w:styleId="Hyperlink"><w:name w:val="Hyperlink"/><w:rPr><w:color w:val="0563C1"/><w:u w:val="single"/></w:rPr></w:style></w:styles>'
 	return zipStore({
-		'[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>',
+		'[Content_Types].xml': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>',
 		'_rels/.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
 		'word/document.xml': documentXml,
 		'word/styles.xml': stylesXml,
-		'word/_rels/document.xml.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>',
+		'word/numbering.xml': docxNumberingXml(),
+		'word/_rels/document.xml.rels': '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + rels.join('') + '</Relationships>',
 	})
 }
 
