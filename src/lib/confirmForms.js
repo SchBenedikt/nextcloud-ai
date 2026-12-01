@@ -34,8 +34,8 @@ const FORMS = {
 	run_terminal_sequence: {
 		title: 'Run terminal commands in sequence',
 		fields: [
-			F('commands', 'Commands (one JSON string array)', 'textarea', { required: true, full: true, transform: (value) => {
-				try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.map((item) => String(item)) : value.split(/\\r?\\n/).map((item) => item.trim()).filter(Boolean) } catch (_) { return value.split(/\\r?\\n/).map((item) => item.trim()).filter(Boolean) }
+			F('commands', 'Commands (JSON string array or one per line)', 'textarea', { required: true, full: true, transform: (value) => {
+				try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed.map((item) => String(item)) : value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean) } catch (_) { return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean) }
 			} }),
 			F('timeout_seconds', 'Timeout per command (seconds)', 'number'),
 			F('stdin', 'Prompt input per command (optional JSON array)', 'textarea', { full: true, transform: (value) => {
@@ -138,14 +138,14 @@ const FORMS = {
 		title: 'Create a file',
 		fields: [
 			F('path', 'File or folder path', 'text', { required: true }),
-			F('content', 'Content', 'textarea', { required: true, full: true }),
+			F('content', 'Content', 'textarea', { required: true, full: true, preserveWhitespace: true }),
 		],
 	},
 	create_note: {
 		title: 'Create a note',
 		fields: [
 			F('title', 'Title', 'text', { required: true }),
-			F('content', 'Content', 'textarea', { required: true, full: true }),
+			F('content', 'Content', 'textarea', { required: true, full: true, preserveWhitespace: true }),
 		],
 	},
 	create_folder: {
@@ -217,8 +217,8 @@ export function confirmForm(name) {
  * Unparseable date/time strings (e.g. "morgen 10:00") stay as editable text so
  * the original wording survives; the backend parser accepts natural language.
  */
-function toPickerValue(value, fieldType) {
-	const raw = value === undefined || value === null ? '' : String(value).trim()
+function toPickerValue(value, fieldType, preserveWhitespace = false) {
+	const raw = value === undefined || value === null ? '' : preserveWhitespace ? String(value) : String(value).trim()
 	if (fieldType === 'date') {
 		const iso = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(raw)
 		if (iso) return { type: 'date', value: iso[1] + '-' + iso[2].padStart(2, '0') + '-' + iso[3].padStart(2, '0') }
@@ -357,7 +357,7 @@ export function buildConfirmForm(conf) {
 			cap.textContent = field.label + (field.required ? ' *' : '')
 			row.append(cap, control)
 		} else {
-			const picker = toPickerValue(state[field.key], field.type)
+			const picker = toPickerValue(state[field.key], field.type, field.preserveWhitespace)
 			const tag = field.type === 'textarea' ? 'textarea' : 'input'
 			control = document.createElement(tag)
 			if (tag === 'input') control.type = nativeType(field, picker)
@@ -369,7 +369,7 @@ export function buildConfirmForm(conf) {
 
 		const getValue = () => {
 			if (field.type === 'checkbox') return control.checked
-			const raw = (control.value || '').trim()
+			const raw = field.preserveWhitespace ? String(control.value || '') : (control.value || '').trim()
 			if (field.type === 'number') return raw === '' ? '' : Number(raw)
 			return raw
 		}
@@ -419,7 +419,7 @@ export function buildConfirmForm(conf) {
 			const empty = (() => {
 				if (field.type === 'checkbox') return false
 				const v = getValue()
-				return v === '' || v === undefined || v === null
+				return v === '' || v === undefined || v === null || (typeof v === 'string' && v.trim() === '')
 			})()
 			const bad = field.required && empty
 			row.classList.toggle('rconfirm-invalid', bad)
