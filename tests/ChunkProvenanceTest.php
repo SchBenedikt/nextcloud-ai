@@ -23,6 +23,35 @@ final class ChunkProvenanceTest extends TestCase {
             self::assertSame($chunk['provenance']['section'], mb_substr($text, $chunk['provenance']['section_offset'], mb_strlen($chunk['provenance']['section'])));
         }
     }
+    public function testIndependentSheetAndSlideMarkersResetTheHeadingPath(): void {
+        $config = $this->createMock(AppConfig::class);
+        $config->method('getInt')->willReturnMap([['chunk_size', 900, 128], ['chunk_overlap', 120, 20]]);
+        $chunker = new Chunker($config);
+        $text = "# Report\nIntro.\n## Budget\nDetails.\n"
+            . "[Page 2]\nSecond page.\n"
+            . "[Sheet: Alpha]\nFirst sheet cell.\n"
+            . "[Sheet: Beta]\nSecond sheet cell.\n"
+            . "[Slide 4]\n## Agenda\nTalk.\n"
+            . "[Slide 5]\nClosing.";
+        $chunks = $chunker->chunk($text);
+        $paths = static function (array $chunks, string $key, string|int $value): array {
+            return array_values(array_map(
+                static fn(array $chunk): array => $chunk['provenance']['heading_path'],
+                array_filter($chunks, static fn(array $chunk): bool => ($chunk['provenance'][$key] ?? null) === $value)
+            ));
+        };
+        // Sheet Beta must not inherit the report's "## Budget" heading path.
+        self::assertSame([[]], $paths($chunks, 'sheet', 'Beta'));
+        self::assertSame([[]], $paths($chunks, 'sheet', 'Alpha'));
+        // Slide 5 starts clean even though slide 4 had "## Agenda".
+        self::assertSame([[]], $paths($chunks, 'slide', 5));
+        // A page break keeps the document's heading path intact.
+        self::assertSame([['Report', 'Budget']], $paths($chunks, 'page', 2));
+        // Markdown headings inside a slide still build the path for that slide.
+        $agenda = array_values(array_filter($chunks, static fn(array $chunk): bool => str_contains($chunk['content'], 'Talk.')));
+        self::assertNotEmpty($agenda);
+        self::assertSame(['Agenda'], $agenda[0]['provenance']['heading_path']);
+    }
     public function testMigrationAddsNullableMetadataOnlyOnce(): void {
         if (!EVA_AI_OCP_AVAILABLE) self::markTestSkipped('OCP required');
         $present = false;
