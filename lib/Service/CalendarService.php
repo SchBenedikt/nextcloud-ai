@@ -188,7 +188,10 @@ class CalendarService {
     private function germanToEnglish(string $val): string {
         $v = trim((string)preg_replace('/\s+/', ' ', $val));
         if (preg_match('/^in (\d+) (minuten?|stunde(?:n)?|tag(?:e|en)?)(?:\s*um\s*(\d{1,2}:\d{2}))?$/i', $v, $m)) {
-            $parts = $m[2];
+            // The regex is case-insensitive but the captured unit keeps its
+            // original casing ("Stunden", "MINUTEN"), so normalize before the
+            // case-sensitive prefix checks below.
+            $parts = mb_strtolower($m[2]);
             $suffix = isset($m[3]) ? ' ' . $m[3] : '';
             if (str_starts_with($parts, 'm')) {
                 return '+' . (int)$m[1] . ' minutes' . $suffix;
@@ -206,6 +209,7 @@ class CalendarService {
             'montag' => 'monday', 'dienstag' => 'tuesday', 'mittwoch' => 'wednesday',
             'donnerstag' => 'thursday', 'freitag' => 'friday', 'samstag' => 'saturday', 'sonntag' => 'sunday',
             'januar' => 'january', 'februar' => 'february', 'märz' => 'march', 'maerz' => 'march',
+            'april' => 'april', 'mai' => 'may',
             'juni' => 'june', 'juli' => 'july', 'august' => 'august', 'september' => 'september',
             'oktober' => 'october', 'november' => 'november', 'dezember' => 'december',
         ];
@@ -269,10 +273,19 @@ class CalendarService {
         // resolved an empty hint through the first personal calendar, so
         // events in shared calendars silently disappeared from answers.
         $calendarHint = trim((string)($args['calendar'] ?? ''));
-        $cal = $calendarHint !== '' && !in_array(mb_strtolower($calendarHint), ['all', 'alle', '*'], true)
-            ? $this->resolveCalendar($userId, $calendarHint)
-            : null;
-        $cals = $cal !== null ? [$cal] : $this->calendars($userId);
+        $hintIsAll = $calendarHint === '' || in_array(mb_strtolower($calendarHint), ['all', 'alle', '*'], true);
+        if ($hintIsAll) {
+            $cals = $this->calendars($userId);
+        } else {
+            // An explicit calendar hint that resolves to nothing must fail
+            // loudly; silently falling back to every calendar would return
+            // unrelated events for a misspelled name.
+            $cal = $this->resolveCalendar($userId, $calendarHint);
+            if ($cal === null) {
+                return ['ok' => false, 'error' => 'Calendar not found: ' . $calendarHint];
+            }
+            $cals = [$cal];
+        }
         if ($cals === []) {
             return ['ok' => false, 'error' => 'No calendar found for this user'];
         }
@@ -332,8 +345,18 @@ class CalendarService {
                             continue;
                         }
                     }
+                    $isRecurring = !empty($occurrence['recurring']);
+                    $seriesId = $c['uri'] . '/' . $uri;
                     $events[] = [
-                        'id' => $c['uri'] . '/' . $uri,
+                        // Recurring occurrences get a unique id with an
+                        // "#occ=" fragment so update/delete can target exactly
+                        // one instance; "series_id" always addresses the whole
+                        // recurring series.
+                        'id' => $isRecurring
+                            ? $seriesId . '#occ=' . $dtstart->setTimezone(new \DateTimeZone('UTC'))->format('Ymd\THis\Z')
+                            : $seriesId,
+                        'series_id' => $seriesId,
+                        'recurring' => $isRecurring,
                         'calendar' => (string)$c['displayname'],
                         'title' => (string)($ve->SUMMARY ?? ''),
                         'start' => $this->formatEventDateTime($dtstart, $isAllDay),
@@ -353,7 +376,7 @@ class CalendarService {
     /**
      * Expand one or more VEVENTs into bounded occurrences in the requested
      * range. EventIterator handles RRULE, RDATE, EXDATE and RECURRENCE-ID.
-     * @return list<array{event:object,start:\DateTimeImmutable,end:?\DateTimeImmutable,all_day:bool}>
+     * @return list<array{event:object,start:\DateTimeImmutable,end:?\DateTimeImmutable,all_day:bool,recurring:bool}>
      */
     private function expandEvents(VCalendar $calendar, \DateTimeImmutable $rangeStart, \DateTimeImmutable $rangeEnd, string $userId): array {
         $out = [];
@@ -365,21 +388,38 @@ class CalendarService {
             }
             try {
                 $iterator = new EventIterator($calendar, (string)($event->UID ?? ''), $tz);
+                // Manual iteration: foreach would call rewind() and undo the
+                // fast-forward. Skipping occurrences that end before the
+                // requested window lets a long-running series (e.g. daily
+                // since years ago) still reach recent dates; the 500 cap then
+                // only bounds occurrences inside/after the window.
+                $iterator->rewind();
+                $iterator->fastForward($rangeStart->modify('-1 second'));
                 $count = 0;
-                foreach ($iterator as $occurrenceStart) {
+                while ($iterator->valid()) {
                     if (++$count > 500) {
                         break;
                     }
-                    $occurrenceStart = \DateTimeImmutable::createFromMutable($occurrenceStart);
+                    $occurrenceStart = self::toImmutable($iterator->current());
                     if ($occurrenceStart > $rangeEnd) {
                         break;
                     }
                     $occurrenceEnd = $iterator->getDtEnd();
-                    $occurrenceEnd = $occurrenceEnd ? \DateTimeImmutable::createFromMutable($occurrenceEnd) : null;
-                    if ($occurrenceEnd !== null && $occurrenceEnd < $rangeStart) {
-                        continue;
+                    $occurrenceEnd = $occurrenceEnd ? self::toImmutable($occurrenceEnd) : null;
+                    // Everything the iterator exposes is position-dependent,
+                    // so capture it before advancing.
+                    $occurrenceEvent = null;
+                    $occurrenceDtStart = null;
+                    if (!(($occurrenceEnd !== null && $occurrenceEnd < $rangeStart)
+                        || ($occurrenceStart < $rangeStart && ($occurrenceEnd === null || $occurrenceEnd <= $rangeStart)))) {
+                        // The iterator exposes the occurrence-specific VEVENT:
+                        // RECURRENCE-ID overrides carry their own summary,
+                        // location, times etc. instead of the master's values.
+                        $occurrenceEvent = $iterator->getEventObject();
+                        $occurrenceDtStart = $occurrenceEvent->DTSTART ?? $event->DTSTART;
                     }
-                    if ($occurrenceStart < $rangeStart && ($occurrenceEnd === null || $occurrenceEnd <= $rangeStart)) {
+                    $iterator->next();
+                    if ($occurrenceEvent === null) {
                         continue;
                     }
                     $key = (string)($event->UID ?? '') . ':' . $occurrenceStart->getTimestamp();
@@ -388,10 +428,11 @@ class CalendarService {
                     }
                     $seen[$key] = true;
                     $out[] = [
-                        'event' => $event,
+                        'event' => $occurrenceEvent,
                         'start' => $occurrenceStart,
                         'end' => $occurrenceEnd,
-                        'all_day' => !$event->DTSTART->hasTime(),
+                        'all_day' => $occurrenceDtStart ? !$occurrenceDtStart->hasTime() : false,
+                        'recurring' => isset($event->RRULE) || isset($event->RDATE),
                     ];
                 }
             } catch (\Throwable $e) {
@@ -404,6 +445,7 @@ class CalendarService {
                         'start' => $start,
                         'end' => $event->DTEND ? $event->DTEND->getDateTime($tz) : null,
                         'all_day' => !$event->DTSTART->hasTime(),
+                        'recurring' => isset($event->RRULE) || isset($event->RDATE),
                     ];
                 }
             }
@@ -462,12 +504,29 @@ class CalendarService {
         if ($cal === null) {
             return ['ok' => false, 'error' => 'No writable calendar found. Create events only in your own calendars.'];
         }
-        $allDay = false;
-        $start = $this->parseTime((string)($args['start'] ?? ''), $userId, $allDay);
+        // Start and end must agree on being all-day dates or date-times;
+        // parseTime reports the detected type through the by-ref flag, so
+        // track each endpoint separately instead of sharing one flag.
+        $allDayStart = false;
+        $start = $this->parseTime((string)($args['start'] ?? ''), $userId, $allDayStart);
         if ($start === null) {
             return ['ok' => false, 'error' => 'Start date/time required. Examples: "2026-08-09T16:00:00Z", "03.08.2026 15:00", "morgen 10:00", "2026-08-09" (all-day).'];
         }
-        $end = $this->parseTime((string)($args['end'] ?? ''), $userId, $allDay);
+        $endInput = trim((string)($args['end'] ?? ''));
+        // parseTime only ever raises the flag to true, so each endpoint gets
+        // its own fresh flag starting at false.
+        $allDayEnd = false;
+        $end = null;
+        if ($endInput !== '') {
+            $end = $this->parseTime($endInput, $userId, $allDayEnd);
+            if ($end === null) {
+                return ['ok' => false, 'error' => 'Invalid end date/time.'];
+            }
+            if ($allDayEnd !== $allDayStart) {
+                return ['ok' => false, 'error' => 'Start and end must both be all-day dates or both include a time.'];
+            }
+        }
+        $allDay = $allDayStart;
         if ($end === null && isset($args['duration_minutes'])) {
             $mins = max(1, min(24 * 60, (int)$args['duration_minutes']));
             $end = $allDay ? $start->modify('+1 day') : $start->modify('+' . $mins . ' minutes');
@@ -493,34 +552,45 @@ class CalendarService {
         ];
     }
 
-    /** @return array{ok:true,result:array}|array{ok:false,error:string} */
-    public function updateEvent(string $userId, array $args): array {
-        $id = trim((string)($args['event_id'] ?? ''));
-        if ($id === '') {
-            return ['ok' => false, 'error' => 'event_id required (use the id from list_calendar_events)'];
+    /**
+     * Split a list_calendar_events id into [calendar object id, occurrence
+     * start timestamp]. Recurring occurrences carry "#occ=YYYYMMDDTHHMMSSZ".
+     * @return array{0:string,1:?int}
+     */
+    private function splitOccurrenceId(string $id): array {
+        if (preg_match('/^(.*)#occ=(\d{8}T\d{6}Z)$/', $id, $m)) {
+            $ts = \DateTimeImmutable::createFromFormat('!Ymd\THis\Z', $m[2], new \DateTimeZone('UTC'));
+            if ($ts !== false) {
+                return [$m[1], $ts->getTimestamp()];
+            }
         }
-        $parts = explode('/', $id, 2);
-        $cal = $this->resolveCalendar($userId, $parts[0] ?? '');
-        if ($cal === null) {
-            return ['ok' => false, 'error' => 'Calendar not found'];
+        return [$id, null];
+    }
+
+    /** The VEVENT that defines the series (no RECURRENCE-ID), or the first one. */
+    private function masterEvent(VCalendar $v) {
+        $first = null;
+        foreach ($v->VEVENT as $ve) {
+            if ($first === null) {
+                $first = $ve;
+            }
+            if (!isset($ve->{'RECURRENCE-ID'})) {
+                return $ve;
+            }
         }
-        if (!$this->calendarWritable($cal, $userId)) {
-            return ['ok' => false, 'error' => 'Calendar is read-only (shared or system). Only your own calendars can be modified.'];
-        }
-        $uri = $parts[1] ?? '';
-        $raw = $this->backend->getCalendarObject((int)$cal['id'], $uri);
-        if ($raw === null || !isset($raw['calendardata'])) {
-            return ['ok' => false, 'error' => 'Event not found'];
-        }
-        try {
-            $v = Reader::read((string)$raw['calendardata']);
-        } catch (\Throwable $e) {
-            return ['ok' => false, 'error' => 'Could not parse event: ' . $e->getMessage()];
-        }
-        $ve = $v->VEVENT ? $v->VEVENT[0] : null;
-        if ($ve === null) {
-            return ['ok' => false, 'error' => 'No VEVENT found'];
-        }
+        return $first;
+    }
+
+    private function isRecurringEvent($ve): bool {
+        return $ve !== null && (isset($ve->RRULE) || isset($ve->RDATE));
+    }
+
+    /**
+     * Apply the mutable event fields from $args to $ve. Returns an error
+     * string on invalid input, null on success. Only keys present in $args
+     * are touched, so partial updates never clear unrelated properties.
+     */
+    private function applyEventFields($ve, array $args, string $userId): ?string {
         if (isset($args['summary']) && (string)$args['summary'] !== '') {
             $ve->SUMMARY = (string)$args['summary'];
         }
@@ -549,7 +619,7 @@ class CalendarService {
             $allDay = false;
             $start = $this->parseTime((string)$args['start'], $userId, $allDay);
             if ($start === null) {
-                return ['ok' => false, 'error' => 'Invalid start time'];
+                return 'Invalid start time';
             }
             $ve->remove('DTSTART');
             $ve->add('DTSTART', $allDay ? $start->format('Ymd') : $start->setTimezone(new \DateTimeZone('UTC'))->format('Ymd\THis\Z'));
@@ -558,7 +628,7 @@ class CalendarService {
             $allDay = false;
             $end = $this->parseTime((string)$args['end'], $userId, $allDay);
             if ($end === null) {
-                return ['ok' => false, 'error' => 'Invalid end time'];
+                return 'Invalid end time';
             }
             $ve->remove('DTEND');
             $ve->add('DTEND', $allDay ? $end->format('Ymd') : $end->setTimezone(new \DateTimeZone('UTC'))->format('Ymd\THis\Z'));
@@ -575,19 +645,276 @@ class CalendarService {
                 $alm->add('DESCRIPTION', (string)$ve->SUMMARY);
             }
         }
+        return null;
+    }
+
+    private function eventTimesChanged(array $args): bool {
+        return (isset($args['start']) && trim((string)$args['start']) !== '')
+            || (isset($args['end']) && trim((string)$args['end']) !== '');
+    }
+
+    /**
+     * Validate the effective DTSTART/DTEND pair after an edit: both must be
+     * the same value type (all-day DATE or DATE-TIME) and end must be after
+     * start. Returns an error string or null.
+     */
+    private function validateEventRange($ve, string $userId): ?string {
+        $dtStart = $ve->DTSTART ?? null;
+        $dtEnd = $ve->DTEND ?? null;
+        if ($dtStart === null || $dtEnd === null) {
+            return null;
+        }
+        if ($dtStart->hasTime() !== $dtEnd->hasTime()) {
+            return 'Refusing to save: start and end must both be all-day dates or both include a time.';
+        }
+        $tz = $this->userTimeZone($userId);
+        $start = $dtStart->getDateTime($tz);
+        $end = $dtEnd->getDateTime($tz);
+        if ($start === null || $end === null || $end <= $start) {
+            return 'Refusing to save: the end must be after the start.';
+        }
+        return null;
+    }
+
+    /** EventIterator yields DateTime or DateTimeImmutable depending on the vobject version. */
+    private static function toImmutable(\DateTimeInterface $d): \DateTimeImmutable {
+        return $d instanceof \DateTimeImmutable ? $d : \DateTimeImmutable::createFromMutable($d);
+    }
+
+    /**
+     * Find one occurrence of a recurring event by its start timestamp.
+     * @return array{0:\DateTimeImmutable,1:?\DateTimeImmutable}|null [start, end]
+     */
+    private function findOccurrence(VCalendar $v, string $uid, int $occurrenceTs, \DateTimeZone $tz): ?array {
+        try {
+            $iterator = new EventIterator($v, $uid, $tz);
+            $target = (new \DateTimeImmutable('@' . $occurrenceTs))->setTimezone($tz);
+            // fastForward stops at the first occurrence whose end is past the
+            // target; iterating forward from there is bounded and cheap.
+            // Manual iteration is required: foreach would rewind() and undo
+            // the fast-forward.
+            $iterator->rewind();
+            $iterator->fastForward($target->modify('-1 day'));
+            $scanned = 0;
+            while ($iterator->valid()) {
+                if (++$scanned > 20000) {
+                    return null;
+                }
+                $start = self::toImmutable($iterator->current());
+                $end = $iterator->getDtEnd();
+                $end = $end ? self::toImmutable($end) : null;
+                $iterator->next();
+                if ($start->getTimestamp() > $occurrenceTs) {
+                    return null;
+                }
+                if ($start->getTimestamp() === $occurrenceTs) {
+                    return [$start, $end];
+                }
+            }
+        } catch (\Throwable $e) {
+            return null;
+        }
+        return null;
+    }
+
+    /** Remove existing RECURRENCE-ID overrides for one occurrence. */
+    private function removeOverride(VCalendar $v, int $occurrenceTs, \DateTimeZone $tz): void {
+        $stale = [];
+        foreach ($v->VEVENT as $ve) {
+            if (!isset($ve->{'RECURRENCE-ID'})) {
+                continue;
+            }
+            try {
+                $rid = $ve->{'RECURRENCE-ID'}->getDateTime($tz);
+            } catch (\Throwable $e) {
+                continue;
+            }
+            if ($rid !== null && $rid->getTimestamp() === $occurrenceTs) {
+                $stale[] = $ve;
+            }
+        }
+        foreach ($stale as $ve) {
+            $v->remove($ve);
+        }
+    }
+
+    /**
+     * Re-express an occurrence instant in the timezone/value style of the
+     * master's DTSTART so RECURRENCE-ID/EXDATE/DTSTART stay consistent.
+     */
+    private function zonedOccurrence($dtStart, \DateTimeImmutable $occStart, \DateTimeZone $userTz): \DateTimeImmutable {
+        if ($dtStart === null || !$dtStart->hasTime()) {
+            return $occStart->setTimezone($userTz);
+        }
+        $raw = (string)$dtStart->getValue();
+        if (str_ends_with($raw, 'Z')) {
+            return $occStart->setTimezone(new \DateTimeZone('UTC'));
+        }
+        $tzid = isset($dtStart['TZID']) ? (string)$dtStart['TZID'] : '';
+        if ($tzid !== '') {
+            try {
+                return $occStart->setTimezone(new \DateTimeZone($tzid));
+            } catch (\Throwable $e) {
+                // fall through to floating
+            }
+        }
+        return $occStart;
+    }
+
+    /**
+     * Update a single occurrence of a recurring event by writing a
+     * RECURRENCE-ID override VEVENT into the same calendar object. The
+     * master and all other occurrences stay untouched.
+     */
+    private function updateOccurrence(VCalendar $v, $master, int $occurrenceTs, array $args, string $userId, array $cal, string $uri, string $rawId): array {
+        $tz = $this->userTimeZone($userId);
+        $occurrence = $this->findOccurrence($v, (string)($master->UID ?? ''), $occurrenceTs, $tz);
+        if ($occurrence === null) {
+            return ['ok' => false, 'error' => 'Occurrence not found in this recurring event.'];
+        }
+        [$occStart, $occEnd] = $occurrence;
+        if (!isset($master->DTSTART)) {
+            return ['ok' => false, 'error' => 'Event has no DTSTART; cannot address a single occurrence.'];
+        }
+        $zonedStart = $this->zonedOccurrence($master->DTSTART, $occStart, $tz);
+
+        $override = clone $master;
+        foreach (['RRULE', 'EXDATE', 'RDATE', 'EXRULE'] as $prop) {
+            $override->remove($prop);
+        }
+        if (isset($override->DTSTART)) {
+            $override->DTSTART->setDateTime($zonedStart, $override->DTSTART->isFloating());
+        }
+        if (isset($override->DTEND) && $occEnd !== null) {
+            $override->DTEND->setDateTime(
+                $this->zonedOccurrence($master->DTEND ?? null, $occEnd, $tz),
+                $override->DTEND->isFloating()
+            );
+        }
+        $recurId = clone $override->DTSTART;
+        $recurId->name = 'RECURRENCE-ID';
+        $override->add($recurId);
+
+        $error = $this->applyEventFields($override, $args, $userId);
+        if ($error !== null) {
+            return ['ok' => false, 'error' => $error];
+        }
+        if ($this->eventTimesChanged($args)) {
+            $error = $this->validateEventRange($override, $userId);
+            if ($error !== null) {
+                return ['ok' => false, 'error' => $error];
+            }
+        }
+
+        $this->removeOverride($v, $occurrenceTs, $tz);
+        $v->add($override);
+
         try {
             $this->backend->updateCalendarObject((int)$cal['id'], $uri, $v->serialize());
         } catch (\Throwable $e) {
             return ['ok' => false, 'error' => 'Calendar update failed: ' . $e->getMessage()];
         }
-        return ['ok' => true, 'result' => ['event' => ['id' => $id, 'title' => (string)$ve->SUMMARY]]];
+        return ['ok' => true, 'result' => ['event' => ['id' => $rawId, 'title' => (string)$override->SUMMARY]]];
+    }
+
+    /**
+     * Delete a single occurrence of a recurring event by adding an EXDATE to
+     * the master VEVENT (matching its DATE/DATE-TIME value type) and dropping
+     * any override for that instance.
+     */
+    private function deleteOccurrence(VCalendar $v, $master, int $occurrenceTs, string $userId, array $cal, string $uri, string $rawId): array {
+        $tz = $this->userTimeZone($userId);
+        $occurrence = $this->findOccurrence($v, (string)($master->UID ?? ''), $occurrenceTs, $tz);
+        if ($occurrence === null) {
+            return ['ok' => false, 'error' => 'Occurrence not found in this recurring event.'];
+        }
+        [$occStart] = $occurrence;
+        $dtStart = $master->DTSTART ?? null;
+        if ($dtStart === null) {
+            return ['ok' => false, 'error' => 'Cannot derive EXDATE for this event. Delete the whole series instead (use series_id).'];
+        }
+        $exDate = clone $dtStart;
+        $exDate->name = 'EXDATE';
+        $exDate->setDateTimes([$this->zonedOccurrence($dtStart, $occStart, $tz)], $dtStart->isFloating());
+        $master->add($exDate);
+        $this->removeOverride($v, $occurrenceTs, $tz);
+
+        try {
+            $this->backend->updateCalendarObject((int)$cal['id'], $uri, $v->serialize());
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'Calendar update failed: ' . $e->getMessage()];
+        }
+        return ['ok' => true, 'result' => 'Deleted occurrence ' . $rawId . ' (rest of the series kept)'];
+    }
+
+    /** @return array{ok:true,result:array}|array{ok:false,error:string} */
+    public function updateEvent(string $userId, array $args): array {
+        $rawId = trim((string)($args['event_id'] ?? ''));
+        if ($rawId === '') {
+            return ['ok' => false, 'error' => 'event_id required (use the id from list_calendar_events)'];
+        }
+        [$id, $occurrenceTs] = $this->splitOccurrenceId($rawId);
+        $scope = mb_strtolower(trim((string)($args['scope'] ?? '')));
+        if ($scope === 'series') {
+            $occurrenceTs = null;
+        } elseif ($scope === 'occurrence' && $occurrenceTs === null) {
+            return ['ok' => false, 'error' => 'Occurrence scope requires an occurrence id ("...#occ=...") as returned by list_calendar_events.'];
+        }
+        $parts = explode('/', $id, 2);
+        $cal = $this->resolveCalendar($userId, $parts[0] ?? '');
+        if ($cal === null) {
+            return ['ok' => false, 'error' => 'Calendar not found'];
+        }
+        if (!$this->calendarWritable($cal, $userId)) {
+            return ['ok' => false, 'error' => 'Calendar is read-only (shared or system). Only your own calendars can be modified.'];
+        }
+        $uri = $parts[1] ?? '';
+        $raw = $this->backend->getCalendarObject((int)$cal['id'], $uri);
+        if ($raw === null || !isset($raw['calendardata'])) {
+            return ['ok' => false, 'error' => 'Event not found'];
+        }
+        try {
+            $v = Reader::read((string)$raw['calendardata']);
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'Could not parse event: ' . $e->getMessage()];
+        }
+        $master = $this->masterEvent($v);
+        if ($master === null) {
+            return ['ok' => false, 'error' => 'No VEVENT found'];
+        }
+        if ($occurrenceTs !== null && $this->isRecurringEvent($master)) {
+            return $this->updateOccurrence($v, $master, $occurrenceTs, $args, $userId, $cal, $uri, $rawId);
+        }
+        $error = $this->applyEventFields($master, $args, $userId);
+        if ($error !== null) {
+            return ['ok' => false, 'error' => $error];
+        }
+        if ($this->eventTimesChanged($args)) {
+            $error = $this->validateEventRange($master, $userId);
+            if ($error !== null) {
+                return ['ok' => false, 'error' => $error];
+            }
+        }
+        try {
+            $this->backend->updateCalendarObject((int)$cal['id'], $uri, $v->serialize());
+        } catch (\Throwable $e) {
+            return ['ok' => false, 'error' => 'Calendar update failed: ' . $e->getMessage()];
+        }
+        return ['ok' => true, 'result' => ['event' => ['id' => $rawId, 'title' => (string)$master->SUMMARY]]];
     }
 
     /** @return array{ok:true,result:string}|array{ok:false,error:string} */
     public function deleteEvent(string $userId, array $args): array {
-        $id = trim((string)($args['event_id'] ?? ''));
-        if ($id === '') {
+        $rawId = trim((string)($args['event_id'] ?? ''));
+        if ($rawId === '') {
             return ['ok' => false, 'error' => 'event_id required'];
+        }
+        [$id, $occurrenceTs] = $this->splitOccurrenceId($rawId);
+        $scope = mb_strtolower(trim((string)($args['scope'] ?? '')));
+        if ($scope === 'series') {
+            $occurrenceTs = null;
+        } elseif ($scope === 'occurrence' && $occurrenceTs === null) {
+            return ['ok' => false, 'error' => 'Occurrence scope requires an occurrence id ("...#occ=...") as returned by list_calendar_events.'];
         }
         $parts = explode('/', $id, 2);
         $cal = $this->resolveCalendar($userId, $parts[0] ?? '');
@@ -602,12 +929,23 @@ class CalendarService {
         if ($raw === null) {
             return ['ok' => false, 'error' => 'Event not found'];
         }
+        if ($occurrenceTs !== null && isset($raw['calendardata'])) {
+            try {
+                $v = Reader::read((string)$raw['calendardata']);
+            } catch (\Throwable $e) {
+                $v = null;
+            }
+            $master = $v !== null ? $this->masterEvent($v) : null;
+            if ($master !== null && $this->isRecurringEvent($master)) {
+                return $this->deleteOccurrence($v, $master, $occurrenceTs, $userId, $cal, $uri, $rawId);
+            }
+        }
         try {
             $this->backend->deleteCalendarObject((int)$cal['id'], $uri);
         } catch (\Throwable $e) {
             return ['ok' => false, 'error' => 'Calendar delete failed: ' . $e->getMessage()];
         }
-        return ['ok' => true, 'result' => 'Deleted event ' . $id];
+        return ['ok' => true, 'result' => 'Deleted event ' . $rawId];
     }
 
     /** @return array{ok:true,result:array}|array{ok:false,error:string} */

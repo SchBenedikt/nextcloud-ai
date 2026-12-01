@@ -207,6 +207,20 @@ const FORMS = {
 	},
 }
 
+/** Normalize a UTC offset suffix ("Z", "+0200", "-05:30") for re-serialization. */
+function normalizeOffset(raw) {
+	const o = String(raw || '').trim().toUpperCase()
+	if (o === 'Z') return 'Z'
+	const m = /^([+-])(\d{2}):?(\d{2})$/.exec(o)
+	return m ? m[1] + m[2] + ':' + m[3] : ''
+}
+
+/** Extract a trailing explicit UTC offset ("Z" or "+hh:mm") from an ISO string. */
+function detectOffset(raw) {
+	const m = /(Z|[+-]\d{2}:?\d{2})\s*$/i.exec(String(raw || ''))
+	return m ? normalizeOffset(m[1]) : undefined
+}
+
 /** @return {{title:string, fields:Array}|null} */
 export function confirmForm(name) {
 	return FORMS[name] || null
@@ -229,15 +243,15 @@ function toPickerValue(value, fieldType) {
 		return { type: 'text', value: raw }
 	}
 	if (fieldType === 'time') {
-		const time = /^(\d{1,2}):(\d{2})/.exec(raw)
-		return time ? { type: 'time', value: time[1].padStart(2, '0') + ':' + time[2] } : { type: 'time', value: '' }
+		const time = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(raw)
+		return time ? { type: 'time', value: time[1].padStart(2, '0') + ':' + time[2] + (time[3] ? ':' + time[3] : '') } : { type: 'time', value: '' }
 	}
 	if (fieldType === 'datetime') {
-		const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{2})/.exec(raw)
+		const m = /^(\d{4})-(\d{1,2})-(\d{1,2})[T ](\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(raw)
 		if (m) {
 			return {
 				type: 'datetime',
-				value: m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0') + 'T' + m[4].padStart(2, '0') + ':' + m[5],
+				value: m[1] + '-' + m[2].padStart(2, '0') + '-' + m[3].padStart(2, '0') + 'T' + m[4].padStart(2, '0') + ':' + m[5] + (m[6] ? ':' + m[6] : ''),
 			}
 		}
 		const de = /^(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})/.exec(raw)
@@ -275,12 +289,21 @@ export function buildConfirmForm(conf) {
 	}
 	// Split model-provided ISO/local datetimes into native date and time fields
 	// so the editable form remains useful even when only `start` was supplied.
-	for (const prefix of ['start', 'end']) {
-		const raw = String(state[prefix] || '')
-		const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/.exec(raw)
-		if (match) {
-			state[prefix] = match[1]
-			state[prefix + '_time'] = match[2]
+	// Only the create form has separate date/time pickers - update forms use
+	// datetime controls that must receive the original value untouched, and an
+	// explicit UTC offset is remembered so it survives the round-trip.
+	const fieldOffsets = {}
+	const splitTimeKeys = new Set()
+	if ((conf && conf.name) === 'create_calendar_event') {
+		for (const prefix of ['start', 'end']) {
+			const raw = String(state[prefix] || '')
+			const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2})(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?\s*$/i.exec(raw)
+			if (match) {
+				state[prefix] = match[1]
+				state[prefix + '_time'] = match[2] + (match[3] ? ':' + match[3] : '')
+				splitTimeKeys.add(prefix + '_time')
+				if (match[4]) fieldOffsets[prefix] = normalizeOffset(match[4])
+			}
 		}
 	}
 	const wrap = document.createElement('div')
@@ -298,11 +321,21 @@ export function buildConfirmForm(conf) {
 
 	form.fields.forEach((field) => {
 		const row = document.createElement('label')
+		// Whether the model actually supplied this argument. Fields that were
+		// absent must stay absent unless the user edits them, otherwise empty
+		// picker values would reach the backend as explicit clears.
+		const hadOriginal = Object.prototype.hasOwnProperty.call(args, field.key) || splitTimeKeys.has(field.key)
+		let dirty = false
 		const visible = (() => {
 			if (!field.showWhen) return true
 			return field.showWhen.values.includes(state[field.showWhen.key])
 		})()
 		const isCheckbox = field.type === 'checkbox'
+		// datetime-local cannot express timezones or seconds: remember the
+		// original argument and any explicit offset so an untouched field
+		// round-trips losslessly and an edited one keeps its zone.
+		let temporalOriginal
+		let temporalOffset
 		row.className = (isCheckbox ? 'rconfirm-check' : 'rconfirm-field') + (field.full ? ' rconfirm-field--full' : '')
 		row.style.display = visible ? '' : 'none'
 
@@ -358,6 +391,10 @@ export function buildConfirmForm(conf) {
 			row.append(cap, control)
 		} else {
 			const picker = toPickerValue(state[field.key], field.type)
+			if (field.type === 'datetime' && hadOriginal) {
+				temporalOriginal = String(state[field.key] ?? '')
+				temporalOffset = detectOffset(temporalOriginal)
+			}
 			const tag = field.type === 'textarea' ? 'textarea' : 'input'
 			control = document.createElement(tag)
 			if (tag === 'input') control.type = nativeType(field, picker)
@@ -370,8 +407,14 @@ export function buildConfirmForm(conf) {
 		const getValue = () => {
 			if (field.type === 'checkbox') return control.checked
 			const raw = (control.value || '').trim()
-			if (field.type === 'number') return raw === '' ? '' : Number(raw)
-			return raw
+			const value = field.type === 'number' ? (raw === '' ? '' : Number(raw)) : raw
+			if (field.type === 'datetime') {
+				if (!dirty && temporalOriginal !== undefined) return temporalOriginal
+				if (dirty && temporalOffset && typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value)) {
+					return value + temporalOffset
+				}
+			}
+			return value
 		}
 		const updateState = () => {
 			state[field.key] = getValue()
@@ -384,28 +427,42 @@ export function buildConfirmForm(conf) {
 				targetRow.row.style.display = isVisible ? '' : 'none'
 			})
 		}
-		control.addEventListener('change', updateState)
-		control.addEventListener('input', updateState)
+		const markDirty = () => { dirty = true; updateState() }
+		control.addEventListener('change', markDirty)
+		control.addEventListener('input', markDirty)
 
-		registry.push({ field, row, control, getValue })
+		registry.push({ field, row, control, getValue, hadOriginal, isDirty: () => dirty })
 		wrap.appendChild(row)
 	})
 
 	const getArguments = () => {
 		const out = { ...state }
-		registry.forEach(({ field, row, control, getValue }) => {
+		registry.forEach(({ field, row, getValue, hadOriginal, isDirty }) => {
 			if (row.style.display === 'none') {
 				delete out[field.key]
 				return
 			}
-			out[field.key] = typeof field.transform === 'function' ? field.transform(getValue()) : getValue()
+			const raw = getValue()
+			const v = typeof field.transform === 'function' ? field.transform(raw) : raw
+			// Arguments the model never supplied stay absent unless the user
+			// actually edited them - otherwise untouched empty pickers would be
+			// sent as explicit clears of existing event properties.
+			const empty = v === '' || v === undefined || v === null || v === false
+			if (!hadOriginal && (!isDirty() || empty)) {
+				delete out[field.key]
+				return
+			}
+			out[field.key] = v
 		})
-		// Combine native date/time controls into the backend's supported values.
+		// Combine native date/time controls into the backend's supported values,
+		// re-appending an explicit UTC offset captured from the original start.
 		if (conf && conf.name === 'create_calendar_event') {
-			if (out.start) out.start = out.start_time ? out.start + ' ' + out.start_time : out.start
-			if (out.end) out.end = out.end_time ? out.end + ' ' + out.end_time : out.end
-			delete out.start_time
-			delete out.end_time
+			for (const prefix of ['start', 'end']) {
+				if (out[prefix] && out[prefix + '_time']) {
+					out[prefix] = out[prefix] + ' ' + out[prefix + '_time'] + (fieldOffsets[prefix] || '')
+				}
+				delete out[prefix + '_time']
+			}
 		}
 		// "public" is the backend alias for link shares (legacy form behavior).
 		if ((conf && conf.name) === 'create_share' && out.type === 'link') out.type = 'public'
