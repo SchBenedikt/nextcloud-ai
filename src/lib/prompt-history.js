@@ -1,5 +1,20 @@
 const MAX_PROMPTS = 500
 
+// Favorites are pinned: they are evicted only when they alone exceed the
+// capacity, in which case the oldest-used favorites go first.
+const capItems = (items) => {
+	if (items.length <= MAX_PROMPTS) return items
+	const kept = []
+	for (const item of items) {
+		if (item.favorite && kept.length < MAX_PROMPTS) kept.push(item)
+	}
+	for (const item of items) {
+		if (kept.length >= MAX_PROMPTS) break
+		if (!item.favorite) kept.push(item)
+	}
+	return kept
+}
+
 export function createPromptHistory(storage, key) {
 	const read = () => {
 		try {
@@ -8,7 +23,7 @@ export function createPromptHistory(storage, key) {
 		} catch (_) { return [] }
 	}
 	const write = (items) => {
-		try { storage.setItem(key, JSON.stringify(items.slice(0, MAX_PROMPTS))); return true } catch (_) { return false }
+		try { storage.setItem(key, JSON.stringify(capItems(items))); return true } catch (_) { return false }
 	}
 	return {
 		list(query = '') {
