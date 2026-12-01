@@ -85,7 +85,14 @@ final class BackgroundChatController extends OCSController {
         } catch (\DomainException $e) {
             return new ErrorDataResponse(['error' => $e->getMessage()], 409);
         }
-        if ($queued === null) return new ErrorDataResponse(['error' => 'Background queue is full or the message is too large'], 429);
+        if (!is_array($queued) || !isset($queued['id'])) {
+            return match ((string)($queued['error'] ?? 'invalid')) {
+                'queue_full' => new ErrorDataResponse(['error' => 'Background queue is full (maximum 10 active requests).'], 429),
+                'storage_budget' => new ErrorDataResponse(['error' => 'Background queue storage limit reached; wait for running requests to finish.'], 429),
+                'message_too_large' => new ErrorDataResponse(['error' => 'Message or history exceeds the maximum size for a background request.'], 400),
+                default => new ErrorDataResponse(['error' => 'chatId, message and history are required'], 400),
+            };
+        }
         $id = $queued['id'];
         // pagehide may fire before the normal user-message persistence call;
         // append it only when it is not already the final stored user message.
