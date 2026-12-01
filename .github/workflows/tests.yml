@@ -196,6 +196,7 @@ jobs:
               php occ app:list | grep -F eva_ai
               cd /srv/nextcloud/apps/eva_ai
               NEXTCLOUD_ROOT=/srv/nextcloud vendor/bin/phpunit --fail-on-skipped tests/ApiControllerIntegrationTest.php
+              NEXTCLOUD_ROOT=/srv/nextcloud vendor/bin/phpunit --fail-on-skipped tests/CalendarServiceTest.php
               composer test
             '
 
@@ -277,6 +278,7 @@ jobs:
               php occ app:list | grep -F eva_ai
               cd /srv/nextcloud/apps/eva_ai
               NEXTCLOUD_ROOT=/srv/nextcloud vendor/bin/phpunit --fail-on-skipped tests/ApiControllerIntegrationTest.php
+              NEXTCLOUD_ROOT=/srv/nextcloud vendor/bin/phpunit --fail-on-skipped tests/CalendarServiceTest.php
               composer test
             '
 

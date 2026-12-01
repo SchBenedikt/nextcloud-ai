@@ -18,6 +18,15 @@ use PHPUnit\Framework\TestCase;
 final class CalendarServiceTest extends TestCase {
 	private const USER = 'alice';
 
+	protected function setUp(): void {
+		parent::setUp();
+		// CalDavBackend ships with the DAV app; without a Nextcloud checkout
+		// (NEXTCLOUD_ROOT) or the app the class cannot be autoloaded.
+		if (!class_exists(CalDavBackend::class) || !interface_exists(IConfig::class)) {
+			$this->markTestSkipped('Nextcloud DAV backend is not available');
+		}
+	}
+
 	/** @param array<string,string> $objects uri => ICS */
 	private function makeService(array $calendars, array $objects): CalendarService {
 		$backend = $this->createMock(CalDavBackend::class);
