@@ -192,7 +192,25 @@ class ChatLearner {
                     continue; // Don't grow sections indefinitely.
                 }
                 $available = self::MAX_FACTS_PER_CATEGORY - $existingFacts;
-                $toAdd = array_slice($facts, 0, $available);
+                // Skip facts already stored in this category (from earlier
+                // chats or manual entries) so repeated learning does not
+                // consume the per-category quota with duplicates.
+                $known = $this->knownCategoryFacts($updated, $header);
+                $toAdd = [];
+                foreach ($facts as $fact) {
+                    $normalized = $this->normalizeFact($fact);
+                    if ($normalized === '' || isset($known[$normalized])) {
+                        continue;
+                    }
+                    $known[$normalized] = true;
+                    $toAdd[] = $fact;
+                    if (count($toAdd) >= $available) {
+                        break;
+                    }
+                }
+                if ($toAdd === []) {
+                    continue;
+                }
 
                 $bullets = array_map(fn($f) => "- {$date}: {$f}", $toAdd);
                 $block = $header . "\n" . implode("\n", $bullets) . "\n";
@@ -226,19 +244,63 @@ class ChatLearner {
     }
 
     /**
+     * Section body between a category header and the next `## ` heading,
+     * or null when the header is absent.
+     */
+    private function categorySection(string $content, string $header): ?string {
+        $pos = strpos($content, $header);
+        if ($pos === false) {
+            return null;
+        }
+        $after = substr($content, $pos + strlen($header));
+        if (preg_match('/^## /m', $after, $m, PREG_OFFSET_CAPTURE) === 1) {
+            $after = substr($after, 0, $m[0][1]);
+        }
+        return $after;
+    }
+
+    /**
      * Count existing bullet points under a section header.
      */
     private function countCategoryFacts(string $content, string $header): int {
-        $pos = strpos($content, $header);
-        if ($pos === false) {
-            return 0;
+        $section = $this->categorySection($content, $header);
+        return $section === null ? 0 : substr_count($section, "\n- ");
+    }
+
+    /**
+     * Normalized fact texts already stored as bullets in a category section.
+     * The optional leading ISO date is part of the storage format, not of the
+     * fact, so dated and manual bullets compare equal.
+     *
+     * @return array<string,true>
+     */
+    private function knownCategoryFacts(string $content, string $header): array {
+        $section = $this->categorySection($content, $header);
+        if ($section === null) {
+            return [];
         }
-        $after = substr($content, $pos + strlen($header));
-        $nextHeader = preg_search('/^## /m', $after);
-        if ($nextHeader !== false) {
-            $after = substr($after, 0, $nextHeader);
+        $known = [];
+        foreach (preg_split('/\r?\n/', $section) ?: [] as $line) {
+            if (!str_starts_with($line, '- ')) {
+                continue;
+            }
+            $text = substr($line, 2);
+            $text = preg_replace('/^\d{4}-\d{2}-\d{2}:\s*/', '', $text) ?? $text;
+            $normalized = $this->normalizeFact($text);
+            if ($normalized !== '') {
+                $known[$normalized] = true;
+            }
         }
-        return substr_count($after, "\n- ");
+        return $known;
+    }
+
+    /**
+     * Comparison key for fact deduplication: case/whitespace/punctuation
+     * differences at the edges do not make a stored fact "new".
+     */
+    private function normalizeFact(string $fact): string {
+        $fact = preg_replace('/\s+/u', ' ', trim($fact)) ?? trim($fact);
+        return mb_strtolower(rtrim($fact, '.'));
     }
 
     /**

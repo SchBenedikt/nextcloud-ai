@@ -56,6 +56,20 @@ final class GeneratedImageStorage {
 			}
 			return $node;
 		}
-		return $home->newFolder('EVA');
+		try {
+			return $home->newFolder('EVA');
+		} catch (\Throwable $e) {
+			// A concurrent first-time request can create the folder between the
+			// existence check and newFolder; accept it when it is a folder now.
+			// File conflicts and real storage errors still surface below.
+			if ($home->nodeExists('EVA')) {
+				$node = $home->get('EVA');
+				if ($node instanceof Folder) {
+					return $node;
+				}
+				throw new RuntimeException('The EVA folder exists but is not a folder.');
+			}
+			throw $e;
+		}
 	}
 }

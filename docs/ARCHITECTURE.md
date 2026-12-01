@@ -206,7 +206,13 @@ per-user routes and run through the same `ActionExecutor` policy as chat tools.
 
 `BackgroundChatController` owns queued-turn admission and lifecycle controls.
 It shares the same per-user limiter, SQL-backed fallback, encrypted `ChatStore`
-and bounded worker queue used by the prior routes.
+and bounded worker queue used by the prior routes. `BackgroundChatQueue`
+bounds storage in bytes as well as items: each queued request is capped at
+1 MiB of serialized JSON (oldest history turns are dropped first), the whole
+per-user queue record at 8 MiB and the completed-run history at 2 MiB.
+Enqueues rejected by these budgets or by the ten-active-request limit return
+distinct error codes so the API can explain the refusal; failed and cancelled
+runs are additionally garbage-collected after 24 hours.
 
 `KnowledgeController` reads and saves each user's `KNOWLEDGE.md` through the
 injected Nextcloud VFS root and initializes the file before reading. It does not

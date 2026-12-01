@@ -93,6 +93,12 @@ class Chunker {
                     $level = strlen($match[1]);
                     $headings = array_filter($headings, static fn($key) => $key < $level, ARRAY_FILTER_USE_KEY);
                     $headings[$level] = mb_substr($match[2], 0, 100);
+                } elseif (preg_match('/^\[(?:Slide\s+\d+|Sheet(?:\s+\d+|:\s*[^\]\r\n]*)?)\]$/u', $trimmed) === 1) {
+                    // Independent document parts start a fresh heading
+                    // hierarchy: a sheet or slide must not inherit the
+                    // previous part's Markdown path. [Page N] markers keep
+                    // the path because pages continue the same document.
+                    $headings = [];
                 }
                 $offset += mb_strlen($line) + 1;
                 $currentBody = '';
