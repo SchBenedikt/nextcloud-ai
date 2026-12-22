@@ -1,4 +1,5 @@
 node_modules/
+/build/
 ragtest.tmp.php
 *.tmp
 vendor/

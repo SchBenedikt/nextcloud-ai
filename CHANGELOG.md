@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.24.7 - 2026-12-22
+
+- Publish releases through the signed App Store workflow: run the PHP and
+  JavaScript checks on the supported floor, sign `appinfo/signature.json`,
+  attach the archive to the GitHub release, and upload it to the Nextcloud App
+  Store after environment approval.
+
 ## 1.24.6 - 2026-11-30
 
 - Fix the Usage Metrics view crashing on render because the slow-tool table
