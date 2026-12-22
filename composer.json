@@ -1,6 +1,7 @@
 {
     "name": "schbenedikt/eva-ai",
     "description": "EVA - AI assistant for Nextcloud with local Ollama, RAG and tools",
+    "version": "1.24.7",
     "license": "AGPL-3.0-or-later",
     "type": "project",
     "require-dev": {
@@ -17,7 +18,9 @@
         }
     },
     "scripts": {
-        "test": "phpunit --colors=always --bootstrap tests/bootstrap.php tests/"
+        "test": "phpunit --colors=always --bootstrap tests/bootstrap.php tests/",
+        "test:unit": "@php vendor/bin/phpunit -c phpunit.xml.dist",
+        "lint": "find . -name '*.php' -not -path './vendor/*' -not -path './build/*' -print0 | xargs -0 -n1 php -l"
     },
     "config": {
         "sort-packages": true

@@ -1,9 +1,10 @@
 name: Build EVA release
 
 on:
-  push:
-    tags:
-      - 'v*.*.*'
+  # Automatic releases run through appstore-build-publish.yml (release: published).
+  # Keep this pipeline as a manual fallback so a tag push cannot start two
+  # App Store uploads at the same time.
+  workflow_dispatch:
 
 permissions:
   contents: write
